@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCorporationData } from './eve';
-import { createBlueprintCollectionReader, validateBlueprintCollectionArgs, type AcceptedBlueprintIdentity } from './blueprint-collection';
+import { assessCollectedBlueprints, collectedPageFreshness, createBlueprintCollectionReader, validateBlueprintCollectionArgs, type AcceptedBlueprintIdentity } from './blueprint-collection';
 import { projectInventoryAnalyticsPage } from './inventory-analytics';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { BlueprintAnalytics } from './blueprint-analytics-types';
@@ -48,19 +48,8 @@ async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promis
   try { const value = await Promise.race([work(), interrupted]); signal.throwIfAborted(); return value; }
   finally { signal.removeEventListener('abort', cancel); }
 }
-function weakestFreshness(pages: BlueprintAnalytics['freshness'][], completed: number, consistency: BlueprintAssetStage['coverage']['consistency']): BlueprintAnalytics['freshness'] {
-  if (!pages.length) return unknownFreshness();
-  const times = pages.map(value => value.cacheExpires === null ? null : Date.parse(value.cacheExpires));
-  const known = times.filter((value): value is number => value !== null), earliest = known.length ? Math.min(...known) : null;
-  const stale = earliest !== null && earliest <= completed;
-  const cacheExpires = earliest === null || !stale && times.some(value => value === null) ? null : new Date(earliest).toISOString();
-  return { state: stale ? 'stale' : cacheExpires === null ? 'unknown' : 'fresh', retrievedAt: pages[0].retrievedAt, cacheExpires, lastModified: consistency === 'consistent' ? pages[0].lastModified : null };
-}
 function finish(blueprints: BlueprintCollection, assets: BlueprintAssetStage, assetsOnly: AssetBlueprintRow[], relationships: BlueprintReconciliation['relationships'], unclassifiedAssetRecords: number, nonBlueprintAssetRecords: number, corporationId: number | null, completed: number): BlueprintReconciliation {
   blueprints = { ...blueprints, generatedAt: new Date(completed).toISOString() };
-  if (blueprints.freshness.cacheExpires !== null && Date.parse(blueprints.freshness.cacheExpires) <= completed && blueprints.freshness.state !== 'stale') {
-    blueprints = { ...blueprints, status: blueprints.status === 'ready' ? 'partial' : blueprints.status, freshness: { ...blueprints.freshness, state: 'stale' }, message: 'Blueprint endpoint pages were collected; source freshness at reconciliation completion is stale.' };
-  }
   const blueprintRecords = blueprints.blueprints.length, matchedRecords = relationships.filter(value => value.status === 'matched').length, conflictingRecords = relationships.length - matchedRecords;
   const summary = { blueprintRecords, assetBlueprintRecords: relationships.length + assetsOnly.length, matchedRecords, conflictingRecords, blueprintOnlyRecords: blueprintRecords - relationships.length, assetOnlyRecords: assetsOnly.length, unclassifiedAssetRecords, nonBlueprintAssetRecords, unionRecords: blueprintRecords + assetsOnly.length };
   const types = new Map<number, BlueprintReconciliation['typeCounts'][number]>();
@@ -108,12 +97,14 @@ export function createBlueprintReconciliationReader(dependencies: Dependencies) 
       // All return paths account for synchronous aggregation and each known page
       // expiry, even when another page had unknown cache metadata.
       const completed = now();
-      result.blueprints.freshness = weakestFreshness(blueprintFreshness, completed, result.blueprints.coverage.consistency);
-      result.assets.freshness = weakestFreshness(assetFreshness, completed, result.assets.coverage.consistency);
-      if (result.blueprints.status === 'ready' && result.blueprints.freshness.state !== 'fresh') result.blueprints.status = 'partial';
-      if (result.assets.status === 'ready' && result.assets.freshness.state !== 'fresh') result.assets.status = 'partial';
-      if (result.blueprints.freshness.state === 'stale') result.blueprints.message = 'Blueprint endpoint pages were collected; source freshness at reconciliation completion is stale.';
-      if (result.status === 'ready' && (result.blueprints.status !== 'ready' || result.assets.status !== 'ready')) result.status = 'partial';
+      result.blueprints.freshness = collectedPageFreshness(blueprintFreshness, completed, result.blueprints.coverage.consistency);
+      result.assets.freshness = collectedPageFreshness(assetFreshness, completed, result.assets.coverage.consistency);
+      if (result.blueprints.summary !== null) {
+        const { status, message } = assessCollectedBlueprints(result.blueprints.coverage, result.blueprints.freshness, result.blueprints.summary.unknownTypeRecords);
+        result.blueprints.status = status;
+        result.blueprints.message = message;
+      }
+      if (result.assets.coverage.pagesRead) result.assets.status = result.assets.coverage.kind === 'all_reported_pages' && result.assets.freshness.state === 'fresh' ? 'ready' : 'partial';
       if (signal.aborted || completed >= deadlineAt) {
         result.assets.coverage.stopReason = stop();
         result.assets.message = 'The reconciliation reached its shared time limit or was cancelled. Only accepted pages remain visible.';
@@ -198,7 +189,7 @@ export function createBlueprintReconciliationReader(dependencies: Dependencies) 
     const consistency = inconsistent ? 'inconsistent' : missingSnapshot ? 'unknown' : 'consistent';
     const allPages = stopReason === 'complete' && pagesExpected !== null && accepted.length === pagesExpected;
     const kind: BlueprintAssetStage['coverage']['kind'] = !accepted.length ? 'unavailable' : inconsistent ? 'partial' : missingSnapshot || pagesExpected === null ? 'unknown' : allPages ? 'all_reported_pages' : 'partial';
-    const freshness = weakestFreshness(accepted, completed, consistency);
+    const freshness = collectedPageFreshness(accepted, completed, consistency);
     const assets: BlueprintAssetStage = { status: accepted.length ? kind === 'all_reported_pages' && freshness.state === 'fresh' ? 'ready' : 'partial' : stopReason === 'cancelled' || stopReason === 'deadline' ? 'unavailable' : firstStatus,
       message: `Asset collection ${stopReason === 'complete' ? 'read all advertised pages' : 'stopped: ' + stopReason.replaceAll('_', ' ')}. Only validated accepted pages contribute; unclassified types remain explicit and missing research fields are not inferred.`, scope,
       coverage: { ...assetsProgress(), kind, completedPages: accepted.map((_value, index) => index + 1), consistency: accepted.length ? consistency : 'unknown', stopReason, failedPage, resultLimit: limit }, freshness };

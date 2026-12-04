@@ -32,7 +32,7 @@ export function contractsAnalyticsResponse(value: unknown, input: ContractsAnaly
   }
   const more = coverage.pages === null ? null : page < coverage.pages, kind = coverage.pages === null ? 'unknown' : page === 1 && coverage.pages === 1 ? 'complete_returned_response' : 'partial';
   if (corporation && result.corporationId === null || coverage.kind !== kind || coverage.pages !== null && coverage.pages < page || coverage.nextPage !== (more && page < 500 ? page + 1 : null) || coverage.pageLimitReached !== (page === 500 && more !== false) ||
-      fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > Date.parse(result.generatedAt) + 60000 || fresh.state !== (fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh') || result.summary === null) throw invalid();
+      fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > Date.parse(result.generatedAt) + 60000 || fresh.state !== (fresh.retrievedAt > result.generatedAt || fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh') || result.summary === null) throw invalid();
   const contracts = result.contracts, summary = result.summary, now = Date.parse(result.generatedAt), outstanding = contracts.filter(row => row.status === 'outstanding');
   if (coverage.rows !== contracts.length || summary.contracts !== contracts.length || new Set(contracts.map(row => row.contractId)).size !== contracts.length ||
       summary.outstanding !== outstanding.length || summary.inProgress !== contracts.filter(row => row.status === 'in_progress').length ||

@@ -96,9 +96,9 @@ export function characterWorkspaceResponse(value: unknown, args: CharacterWorksp
     if (value.coverage !== 'unavailable' || value.metrics.length || value.columns.length || value.rows.length || value.next !== null || !validLabels(value, args)) return invalid();
     return value as CharacterWorkspace;
   }
-  const stale = date(value.cacheExpires) && Date.parse(value.cacheExpires) <= Date.parse(value.generatedAt);
-  if (!metadataDate(value.retrievedAt) || value.coverage === 'unavailable' || value.status === 'ready' && (value.coverage !== 'complete' || value.cacheExpires === null || stale) ||
-      value.status === 'partial' && value.coverage === 'complete' && value.cacheExpires !== null && !stale) return invalid();
+  const fresh = metadataDate(value.retrievedAt) && value.retrievedAt <= value.generatedAt && metadataDate(value.cacheExpires) && value.generatedAt < value.cacheExpires;
+  if (!metadataDate(value.retrievedAt) || value.coverage === 'unavailable' || value.status === 'ready' && (value.coverage !== 'complete' || !fresh) ||
+      value.status === 'partial' && value.coverage === 'complete' && fresh) return invalid();
   const specs = columnSpecs[args.view];
   if (value.columns.length !== specs.length || value.columns.some((column, index) => !record(column) || !keys(column, ['key', 'label', 'unit']) ||
       column.key !== specs[index].key || column.label !== specs[index].label || column.unit !== specs[index].unit)) return invalid();

@@ -52,7 +52,7 @@ function validateAssets(stage: BlueprintAssetStage, generatedAt: string) {
     return;
   }
   if (c.pagesRead === 0 || c.kind === 'unavailable' || c.stopReason === 'not_started' || f.retrievedAt === null || Date.parse(f.retrievedAt) > Date.parse(generatedAt) + 60000 ||
-      f.state !== (f.cacheExpires === null ? 'unknown' : Date.parse(f.cacheExpires) <= Date.parse(generatedAt) ? 'stale' : 'fresh') ||
+      f.state !== (Date.parse(f.retrievedAt) > Date.parse(generatedAt) || f.cacheExpires === null ? 'unknown' : Date.parse(f.cacheExpires) <= Date.parse(generatedAt) ? 'stale' : 'fresh') ||
       c.duplicateRecords > 0 && c.consistency !== 'inconsistent' || (c.consistency === 'consistent') !== (f.lastModified !== null)) throw invalid();
   const all = c.stopReason === 'complete' && c.pagesExpected !== null && c.pagesRead === c.pagesExpected;
   const kind = c.consistency === 'inconsistent' ? 'partial' : c.consistency === 'unknown' || c.pagesExpected === null ? 'unknown' : all ? 'all_reported_pages' : 'partial';

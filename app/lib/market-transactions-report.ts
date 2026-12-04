@@ -1,21 +1,9 @@
-import { readMarketTransactions } from './market-transactions';
+import { createMarketReadBudget, readMarketTransactions } from './market-transactions';
 import { compareMarketISK, groupMarketTransactionCells } from './market-transactions-grouping';
 import type { MarketTransactionsAnalytics } from './market-transactions-types';
 
-type Groups = ReturnType<typeof groupMarketTransactionCells>;
-export type MarketTransactionsReport = Omit<MarketTransactionsAnalytics, 'cells' | 'types'> & {
-  daily: Groups['daily'];
-  dailyLimit: 30;
-  dailyTotal: number | null;
-  dailyOmitted: number | null;
-  topTypes: Groups['byType'];
-  typeLimit: 20;
-  typeTotal: number | null;
-  typesOmitted: number | null;
-};
-
 /** Project a single validated batch; never joins cursors or reads another feed. */
-export function projectMarketTransactionsReport(value: MarketTransactionsAnalytics): MarketTransactionsReport {
+export function projectMarketTransactionsReport(value: MarketTransactionsAnalytics) {
   const groups = value.summary === null ? null : groupMarketTransactionCells(value.cells, value.types);
   const { coverage, freshness, summary } = value;
   const ranked = groups?.byType.slice().sort((a, b) => compareMarketISK(b.grossTradeISK, a.grossTradeISK) || a.typeId - b.typeId) ?? [];
@@ -24,9 +12,9 @@ export function projectMarketTransactionsReport(value: MarketTransactionsAnalyti
     generatedAt: value.generatedAt, status: value.status, message: value.message, scope: value.scope,
     coverage: {
       kind: coverage.kind, fromId: coverage.fromId, nextFromId: coverage.nextFromId,
-      returnedEntries: coverage.returnedEntries, includedEntries: coverage.includedEntries,
-      excludedCorporationEntries: coverage.excludedCorporationEntries, boundaryEntries: coverage.boundaryEntries,
-      includedBoundaryEntries: coverage.includedBoundaryEntries,
+      returnedEntries: summary === null ? null : coverage.returnedEntries, includedEntries: summary === null ? null : coverage.includedEntries,
+      excludedCorporationEntries: summary === null ? null : coverage.excludedCorporationEntries, boundaryEntries: summary === null ? null : coverage.boundaryEntries,
+      includedBoundaryEntries: summary === null ? null : coverage.includedBoundaryEntries,
       firstIncludedDate: coverage.firstIncludedDate, lastIncludedDate: coverage.lastIncludedDate,
     },
     freshness: { state: freshness.state, retrievedAt: freshness.retrievedAt, cacheExpires: freshness.cacheExpires, lastModified: freshness.lastModified },
@@ -35,11 +23,11 @@ export function projectMarketTransactionsReport(value: MarketTransactionsAnalyti
       unmappedTypes: summary.unmappedTypes, grossPurchasesISK: summary.grossPurchasesISK, grossSalesISK: summary.grossSalesISK,
     },
     daily: (groups?.daily.slice(-30) ?? []).map(row => ({ date: row.date, entries: row.entries, buyEntries: row.buyEntries, sellEntries: row.sellEntries, grossPurchasesISK: row.grossPurchasesISK, grossSalesISK: row.grossSalesISK })),
-    dailyLimit: 30, dailyTotal: groups?.daily.length ?? null, dailyOmitted: groups === null ? null : Math.max(0, groups.daily.length - 30),
+    dailyLimit: 30 as const, dailyTotal: groups?.daily.length ?? null, dailyOmitted: groups === null ? null : Math.max(0, groups.daily.length - 30),
     topTypes: ranked.slice(0, 20).map(row => ({ typeId: row.typeId, name: row.name, mapped: row.mapped, entries: row.entries,
       buyEntries: row.buyEntries, sellEntries: row.sellEntries, buyQuantity: row.buyQuantity, sellQuantity: row.sellQuantity,
       grossPurchasesISK: row.grossPurchasesISK, grossSalesISK: row.grossSalesISK, grossTradeISK: row.grossTradeISK })),
-    typeLimit: 20, typeTotal: groups?.byType.length ?? null, typesOmitted: groups === null ? null : Math.max(0, groups.byType.length - 20),
+    typeLimit: 20 as const, typeTotal: groups?.byType.length ?? null, typesOmitted: groups === null ? null : Math.max(0, groups.byType.length - 20),
     precisionPolicy: value.precisionPolicy,
     limitations: [
       ...value.limitations,
@@ -50,8 +38,15 @@ export function projectMarketTransactionsReport(value: MarketTransactionsAnalyti
   };
 }
 
+export type MarketTransactionsReport = ReturnType<typeof projectMarketTransactionsReport>;
+
 export async function readMarketTransactionsReport(user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<MarketTransactionsReport> {
-  const result = await readMarketTransactions(user, input, options);
+  const budget = createMarketReadBudget(Date.now, options.signal);
+  const result = await readMarketTransactions(user, input, { ...options, budget });
   options.signal?.throwIfAborted();
-  return projectMarketTransactionsReport(result);
+  if (result.summary === null) return projectMarketTransactionsReport(result);
+  budget.check();
+  const report = projectMarketTransactionsReport(result);
+  budget.check();
+  return report;
 }

@@ -35,7 +35,7 @@ export function calendarAnalyticsResponse(value: unknown, input: CalendarAnalyti
   }
   const events = result.events, summary = result.summary, schedule = result.schedule, lastId = events.at(-1)?.eventId ?? null;
   const continuation = events.length === 0 ? 'empty' : lastId === null ? 'missing_last_id' : lastId === from ? 'unchanged_cursor' : 'available';
-  const freshness = fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= now ? 'stale' : 'fresh';
+  const freshness = fresh.retrievedAt === null || fresh.retrievedAt > result.generatedAt || fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= now ? 'stale' : 'fresh';
   if (coverage.kind !== 'returned_batch' || coverage.events !== events.length || coverage.continuation !== continuation || coverage.nextFromEvent !== (continuation === 'available' ? lastId : null) || fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > now + 60000 || fresh.state !== freshness || result.status !== (freshness === 'fresh' ? 'ready' : 'partial') || summary === null || schedule === null || schedule.asOf !== result.generatedAt) throw invalid();
   const ids = events.filter(row => row.eventId !== null).map(row => row.eventId);
   if (new Set(ids).size !== ids.length || events.some((row, index) => row.row !== index + 1 || (row.titleState === 'reported' ? row.title === null || row.titleTruncated && Array.from(row.title).length !== 256 : row.title !== null || row.titleTruncated))) throw invalid();

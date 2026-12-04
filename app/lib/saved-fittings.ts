@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { FittingFlag, FittingFlagGroup, SavedFitting, SavedFittings, SavedFittingsArgs, SavedFittingType } from './saved-fittings-types';
 
@@ -135,7 +135,7 @@ function project(selected: SavedFittingsArgs, accepted: ReturnType<typeof accept
 }
 function finish(result: SavedFittings, at: number): SavedFittings {
   result.generatedAt = new Date(at).toISOString();
-  result.freshness.state = result.freshness.cacheExpires === null ? 'unknown' : Date.parse(result.freshness.cacheExpires) <= at ? 'stale' : 'fresh';
+  result.freshness.state = analyticsCacheFreshness(result.freshness.retrievedAt, result.freshness.cacheExpires, at);
   result.status = result.freshness.state === 'fresh' && result.summary?.redactedNames === 0 && result.summary.truncatedNames === 0 ? 'ready' : 'partial';
   bounded(result); return result;
 }
@@ -174,4 +174,7 @@ export function createSavedFittingsReader(dependencies: Dependencies) {
     }
   };
 }
-export const getSavedFittings = createSavedFittingsReader({ connections: listConnections, character: readCharacterData });
+export const getSavedFittings = createSavedFittingsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData, readCorporationData } from './eve';
-import { overviewDate, OverviewDataError, summarizeOverview } from './overview-summary';
+import { overviewDate, OverviewDataError, prepareOverviewSummary, type OverviewSummary } from './overview-summary';
 import type { Overview, OverviewArgs, OverviewSection, OverviewSectionId, OverviewView } from './overview-types';
 
 type SectionSpec = { id: OverviewSectionId; title: string; dataset: string; scope: string; parameters?: Record<string, unknown> };
@@ -98,13 +98,17 @@ export function createOverviewReader(dependencies: Dependencies) {
   return async function read(user: string, input: unknown, options: OverviewOptions = {}): Promise<Overview> {
     const selected = args(input), now = dependencies.now ?? Date.now;
     if (!user || typeof user !== 'string') throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const budget = 55000, deadline = now() + budget, timer = AbortSignal.timeout(budget);
+    const signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
+    const expired = () => signal.aborted || now() >= deadline;
+    const timeoutMessage = 'The overview request was cancelled or reached its time limit. Refresh to try again.';
     signal.throwIfAborted();
     const connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId);
-    if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     signal.throwIfAborted();
+    if (expired()) throw new EveError(timeoutMessage, 504);
+    if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     const specs = selected.view === 'personal' ? personal : corporation;
-    const sections: OverviewSection[] = [];
+    const sections: Array<OverviewSection | ((asOf: number) => OverviewSection)> = [];
     let blocked = '', corporationId: number | undefined, corporationChanged = false;
     // Sequential requests avoid refresh-lock contention, honor rate-limit stops,
     // and ensure that corporation changes are detected before another read starts.
@@ -113,14 +117,15 @@ export function createOverviewReader(dependencies: Dependencies) {
         sections.push(blank(spec, 'needs_permission', selected.view === 'corporation' ? 'Select this optional corporation permission and authorize the character again. Existing grants are not changed automatically.' : 'Authorize this character again with the required read permission.'));
         continue;
       }
-      if (signal.aborted || blocked) {
-        sections.push(blank(spec, 'unavailable', blocked || 'The overview request was cancelled or reached its time limit. Refresh to try again.'));
+      if (blocked || expired()) {
+        sections.push(blank(spec, 'unavailable', blocked || timeoutMessage));
         continue;
       }
+      const previousCorporationId = corporationId;
       try {
         const reader = selected.view === 'personal' ? dependencies.character : dependencies.corporation;
         const result = await abortable(() => reader(user, { characterId: selected.characterId, dataset: spec.dataset, ...(spec.parameters ? { parameters: spec.parameters } : {}) }, signal), signal);
-        signal.throwIfAborted();
+        if (expired()) throw new EveError(timeoutMessage, 504);
         if (!record(result) || result.characterId !== selected.characterId || result.dataset !== spec.dataset || !overviewDate(result.retrievedAt)) throw new OverviewDataError();
         if (selected.view === 'corporation') {
           if (!positiveId(result.corporationId)) throw new OverviewDataError();
@@ -132,16 +137,20 @@ export function createOverviewReader(dependencies: Dependencies) {
           }
           corporationId = result.corporationId;
         }
-        const summary = summarizeOverview(spec.id, result.data, now(), selected.view === 'personal');
+        const prepared = prepareOverviewSummary(spec.id, result.data, selected.view === 'personal');
         const completeness = coverage(result.pagination, spec, selected.view);
-        if (summary.partial) {
-          completeness.value = 'partial';
-          completeness.message = 'Coverage is limited to the divisions actually returned.';
-        }
-        sections.push({ id: spec.id, title: spec.title, scope: spec.scope, status: completeness.value === 'complete' ? 'ready' : 'partial', metrics: summary.metrics, message: `${summary.message} ${completeness.message}`, coverage: completeness.value, retrievedAt: overviewDate(result.retrievedAt), cacheExpires: headerDate(result.cacheExpires), cacheControl: cacheControl(result.cacheControl), lastModified: headerDate(result.lastModified) });
+        const metadata = { retrievedAt: overviewDate(result.retrievedAt), cacheExpires: headerDate(result.cacheExpires), cacheControl: cacheControl(result.cacheControl), lastModified: headerDate(result.lastModified) };
+        if (expired()) throw new EveError(timeoutMessage, 504);
+        const section = (summary: OverviewSummary): OverviewSection => {
+          const coverage = summary.partial ? 'partial' : completeness.value;
+          const note = summary.partial ? 'Coverage is limited to the divisions actually returned.' : completeness.message;
+          return { id: spec.id, title: spec.title, scope: spec.scope, status: coverage === 'complete' ? 'ready' : 'partial', metrics: summary.metrics, message: summary.message + ' ' + note, coverage, ...metadata };
+        };
+        sections.push(typeof prepared === 'function' ? asOf => section(prepared(asOf)) : section(prepared));
       } catch (error) {
-        if (signal.aborted) {
-          blocked = 'The overview request was cancelled or reached its time limit. Refresh to try again.';
+        if (expired()) {
+          corporationId = previousCorporationId;
+          blocked = timeoutMessage;
           sections.push(blank(spec, 'unavailable', blocked));
         } else if (error instanceof EveError && (error.status === 401 || error.status === 404 || error.status === 409)) {
           blocked = 'The character connection changed or its authorization expired. Reload connection status and reconnect if needed.';
@@ -161,12 +170,15 @@ export function createOverviewReader(dependencies: Dependencies) {
       corporationId = undefined;
       for (let index = 0; index < sections.length; index++) sections[index] = blank(specs[index], 'unavailable', blocked);
     }
+    // Accepted sections share the last observable server time. Hosted Workers
+    // do not advance their clock while JavaScript prepares a section.
+    const asOf = now();
     return {
       ...selected,
       ...(corporationId === undefined ? {} : { corporationId }),
-      generatedAt: new Date(now()).toISOString(),
-      coverage: selected.view === 'personal' ? 'One selected connected character. Each section reports its own freshness and coverage; other characters and accounts are not included.' : 'The selected character’s current corporation, checked at each read. Corporation data is separate from personal holdings; each section reports its own coverage.',
-      sections,
+      generatedAt: new Date(asOf).toISOString(),
+      coverage: (selected.view === 'personal' ? 'One selected connected character. Each section reports its own freshness and coverage; other characters and accounts are not included.' : 'The selected character’s current corporation, checked at each read. Corporation data is separate from personal holdings; each section reports its own coverage.') + ' Schedules use the latest server time observed during this read.',
+      sections: sections.map(section => typeof section === 'function' ? section(asOf) : section),
     };
   };
 }

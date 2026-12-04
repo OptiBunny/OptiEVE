@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData, readCorporationData } from './eve';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { IndustryAnalytics, IndustryJob, IndustryJobStatus, IndustrySchedule } from './industry-analytics-types';
 
@@ -77,13 +77,8 @@ function expiry(response: Record<string, unknown>, received: number): string | n
   if (!integer(age, 0, 604800)) return null;
   const maxAgeDirective = directives.find(value => /^\s*max-age(?=\s*(?:=|$))/i.test(value));
   const match = maxAgeDirective && /^\s*max-age=(\d+)\s*$/i.exec(maxAgeDirective), maxAge = match ? Number(match[1]) : null;
-  const cached = integer(maxAge, 0, 604800) && date !== null && date <= received + 60000 ? Math.min(date + maxAge * 1000, received + (maxAge - age) * 1000) : null;
-  // An explicit max-age cannot fall back to Expires when its evidence is unusable.
-  if (maxAgeDirective && cached === null) return null;
-  const until = expires === null ? cached : cached === null ? expires : Math.min(expires, cached);
-  // Optional cache metadata must stay in the browser DTO's four-digit UTC-year domain.
-  const normalized = until === null ? null : new Date(until).toISOString();
-  return normalized?.length === 24 ? normalized : null;
+  if (maxAgeDirective && !integer(maxAge, 0, 604800)) return null;
+  return analyticsCacheExpiry(expires, date, received, age, maxAge, response.cacheTiming);
 }
 async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
@@ -141,13 +136,13 @@ function schedule(jobs: IndustryJob[], completed: number): IndustrySchedule {
   result.daily = [...daily].sort(([left], [right]) => left.localeCompare(right)).map(([date, activeJobs]) => ({ date, activeJobs }));
   return result;
 }
-function summarize(selection: Selection, response: unknown, completed: number): IndustryAnalytics {
+function summarize(selection: Selection, response: unknown, now: () => number): IndustryAnalytics {
   if (!record(response) || response.characterId !== selection.characterId || response.dataset !== 'industry_jobs' ||
       selection.entity === 'corporation' && (response.entity !== 'corporation' || !integer(response.corporationId, 1)) ||
       selection.entity === 'character' && (response.entity !== undefined && response.entity !== 'character' || response.corporationId != null) ||
       !Array.isArray(response.data) || response.data.length > 5000) return invalid();
   const retrievedAt = timestamp(response.retrievedAt);
-  if (!retrievedAt || Date.parse(retrievedAt) > completed + 60000) return invalid();
+  if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return invalid();
   const selectedCoverage = coverage(selection, response.pagination, response.data.length);
   const seen = new Set<number>(), activityCounts = new Map<number, { activityId: number; label: string; count: number }>();
   const statusCounts = statuses.map(status => ({ status, count: 0 }));
@@ -170,19 +165,21 @@ function summarize(selection: Selection, response: unknown, completed: number): 
       runs: row.runs, durationSeconds: row.duration, startAt, endAt, pauseAt: optionalDate(row.pause_date), completedAt: optionalDate(row.completed_date) };
   }).sort((left, right) => left.endAt.localeCompare(right.endAt) || left.jobId - right.jobId);
   const active = jobs.filter(row => row.status === 'active');
+  const sortedActivities = [...activityCounts.values()].sort((left, right) => right.count - left.count || left.activityId - right.activityId);
+  const completed = now();
   const summary = { jobs: jobs.length, active: active.length, ready: statusCounts.find(row => row.status === 'ready')!.count, paused: statusCounts.find(row => row.status === 'paused')!.count,
     activePastEnd: active.filter(row => Date.parse(row.endAt) <= completed).length,
     activeDueWithin24h: active.filter(row => Date.parse(row.endAt) > completed && Date.parse(row.endAt) <= completed + 86400000).length,
     unknownBlueprintNames, unknownProductNames };
   const cacheExpires = expiry(response, Date.parse(retrievedAt));
-  const freshness: IndustryAnalytics['freshness'] = { state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= completed ? 'stale' : 'fresh', retrievedAt, cacheExpires,
+  const freshness: IndustryAnalytics['freshness'] = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires,
     lastModified: headerTime(response.lastModified) === null ? null : new Date(headerTime(response.lastModified)!).toISOString() };
   const complete = selectedCoverage.kind === 'complete_returned_response' && freshness.state === 'fresh' && unknownBlueprintNames === 0 && unknownProductNames === 0;
   const message = (selection.entity === 'character' ? 'One character industry response. ' : `Corporation industry page ${selection.page}${selectedCoverage.pages === null ? '; page count unknown' : ` of ${selectedCoverage.pages}`}. `) +
     (selection.includeCompleted ? 'Completed jobs were requested within EVE’s available past-90-day window. ' : 'Completed jobs were not requested. ') +
-    `Counts describe returned records; source freshness is ${freshness.state}. No history is saved.`;
+    `Counts describe returned records; source freshness is ${freshness.state} as of ${new Date(completed).toISOString()}. No history is saved.`;
   return { ...blank(selection, completed, complete ? 'ready' : 'partial', message), corporationId: selection.entity === 'corporation' ? response.corporationId as number : null,
-    coverage: selectedCoverage, freshness, summary, schedule: schedule(jobs, completed), statusCounts, activityCounts: [...activityCounts.values()].sort((left, right) => right.count - left.count || left.activityId - right.activityId), jobs };
+    coverage: selectedCoverage, freshness, summary, schedule: schedule(jobs, completed), statusCounts, activityCounts: sortedActivities, jobs };
 }
 
 /** One owned response; no follow-up page, public lookup, persistence or game mutation. */
@@ -190,20 +187,26 @@ export function createIndustryAnalyticsReader(dependencies: Dependencies) {
   return async (user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<IndustryAnalytics> => {
     const selection = validateIndustryAnalyticsArgs(input), now = dependencies.now ?? Date.now;
     if (typeof user !== 'string' || !user) throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const budget = 55000, deadline = now() + budget, timer = AbortSignal.timeout(budget);
+    const signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
+    const expired = (at = now()) => signal.aborted || at >= deadline;
+    const timedOut = () => blank(selection, now(), 'unavailable', 'The industry request was cancelled or reached its time limit. Refresh to try again.');
     signal.throwIfAborted();
     let connection: { characterId: number; scopes: string[] } | undefined;
     try { connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selection.characterId); }
-    catch { return blank(selection, now(), 'unavailable', signal.aborted ? 'The industry request was cancelled or reached its time limit.' : 'Connection status could not be checked. Refresh to try again.'); }
+    catch { return expired() ? timedOut() : blank(selection, now(), 'unavailable', 'Connection status could not be checked. Refresh to try again.'); }
+    if (expired()) return timedOut();
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     if (!connection.scopes.includes(scopes[selection.entity])) return blank(selection, now(), 'needs_permission', 'This character has not granted the required industry read permission. Review Connections; no extra access is requested automatically.');
     try {
       const args: DatasetArgs = { characterId: selection.characterId, dataset: 'industry_jobs', parameters: { includeCompleted: selection.includeCompleted, ...(selection.entity === 'corporation' ? { page: selection.page } : {}) } };
       const read = selection.entity === 'corporation' ? dependencies.corporation : dependencies.character;
       const response = await abortable(() => read(user, args, signal), signal);
-      return summarize(selection, response, now());
+      if (expired()) return timedOut();
+      const result = summarize(selection, response, now);
+      return expired() ? timedOut() : result;
     } catch (error) {
-      if (signal.aborted) return blank(selection, now(), 'unavailable', 'The industry request was cancelled or reached its time limit. Refresh to try again.');
+      if (expired()) return timedOut();
       if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selection, now(), 'unavailable', 'The connection changed or its authorization expired. Reload connection status before trying again.');
       if (error instanceof EveError && error.status === 403) return blank(selection, now(), 'unavailable', selection.entity === 'corporation' ? 'EVE denied this read. Check the character’s corporation industry permission and Factory Manager role.' : 'EVE denied this read. Check the character’s industry read permission.');
       if (error instanceof EveError && error.status === 429) return blank(selection, now(), 'unavailable', 'EVE is rate limiting requests. Wait before refreshing; no automatic retry was made.');
@@ -211,4 +214,8 @@ export function createIndustryAnalyticsReader(dependencies: Dependencies) {
     }
   };
 }
-export const readIndustryAnalytics = createIndustryAnalyticsReader({ connections: listConnections, character: readCharacterData, corporation: readCorporationData });
+export const readIndustryAnalytics = createIndustryAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+  corporation: (user, args, signal) => readCorporationData(user, args, signal, { includeCacheTiming: true }),
+});

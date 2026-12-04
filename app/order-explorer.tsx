@@ -34,9 +34,10 @@ export default function OrderExplorer({ result }: { result: OrderAnalytics }) {
   function selectType(typeId: number, selectedSide: 'buy' | 'sell') { reset(); setType(String(typeId)); setSide(selectedSide); }
   function selectDate(date: string) { reset(); setWindow('next30d'); setDay(date); }
   const now = Date.parse(result.generatedAt), values = grouped?.valuedOrders ?? result.orders.map(order => ({ order, remainingValueISK: null }));
+  const term = query.trim().toLowerCase();
   const matching = values.filter(({ order }) => {
     const bucket = orderExpiryWindow(order.expiresAt, now), selectedWindow = window === 'all' || window === 'next30d' && bucket !== 'past' && bucket !== 'later' || window === bucket;
-    return selectedWindow && (side === 'all' || side === order.side) && (!type || String(order.typeId) === type) && (!day || order.expiresAt.slice(0, 10) === day) && `${order.name} ${order.typeId} ${order.orderId}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
+    return selectedWindow && (side === 'all' || side === order.side) && (!type || String(order.typeId) === type) && (!day || order.expiresAt.slice(0, 10) === day) && `${order.name} ${order.typeId} ${order.orderId}`.toLowerCase().includes(term);
   }).sort((a, b) => sort === 'name' ? a.order.name.localeCompare(b.order.name) || a.order.orderId - b.order.orderId : sort === 'issued' ? b.order.issuedAt.localeCompare(a.order.issuedAt) || a.order.orderId - b.order.orderId : sort === 'value' && a.remainingValueISK !== null && b.remainingValueISK !== null ? compareOrderISK(b.remainingValueISK, a.remainingValueISK) || a.order.orderId - b.order.orderId : a.order.expiresAt.localeCompare(b.order.expiresAt) || a.order.orderId - b.order.orderId);
   const shown = matching.slice(offset, offset + 100), buy = grouped ? rankOrderTypes(grouped.byType, 'buy') : [], sell = grouped ? rankOrderTypes(grouped.byType, 'sell') : [], maximum = decimalMaximum([...buy.slice(0, 12).map(row => row.buyBidISK), ...sell.slice(0, 12).map(row => row.sellAskISK)]);
   const typeCounts = new Map<number, { label: string; value: number }>(); for (const order of result.orders) { const row = typeCounts.get(order.typeId) ?? { label: `${order.name} · ${order.typeId}`, value: 0 }; row.value++; typeCounts.set(order.typeId, row); }

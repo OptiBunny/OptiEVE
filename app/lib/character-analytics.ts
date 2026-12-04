@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { OverviewDataError, overviewDate } from './overview-summary';
+import { OverviewDataError, analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
 import type { CharacterAnalytics, CharacterAnalyticsRequest, CharacterAnalyticsSection, CharacterAnalyticsStatus, CharacterAttributesAnalytics, CharacterQueueAnalytics, CharacterQueueEntry, CharacterSkillGroup, CharacterSkillsAnalytics, CharacterTrainingSchedule } from './character-analytics-types';
 
 const skillsScope = 'esi-skills.read_skills.v1';
@@ -71,16 +71,8 @@ function cacheExpiry(response: Record<string, unknown>, received: number): strin
   if (!integer(age, 0, 604800)) return null;
   const maxAgeDirective = directives.find(value => /^\s*max-age(?=\s*(?:=|$))/i.test(value));
   const match = maxAgeDirective && /^\s*max-age=(\d+)\s*$/i.exec(maxAgeDirective), maxAge = match ? Number(match[1]) : null;
-  const cached = integer(maxAge, 0, 604800) && date !== null && date <= received + 60000
-    ? Math.min(date + maxAge * 1000, received + (maxAge - age) * 1000) : null;
-  // Expires can establish an absolute lifetime when max-age is absent. If
-  // both are available, the earlier boundary wins; an aged cache is never new.
-  // An explicit max-age cannot fall back to Expires when its evidence is unusable.
-  if (maxAgeDirective && cached === null) return null;
-  const until = expires === null ? cached : cached === null ? expires : Math.min(expires, cached);
-  // Optional cache metadata must stay in the browser DTO's four-digit UTC-year domain.
-  const normalized = until === null ? null : new Date(until).toISOString();
-  return normalized?.length === 24 ? normalized : null;
+  if (maxAgeDirective && !integer(maxAge, 0, 604800)) return null;
+  return analyticsCacheExpiry(expires, date, received, age, maxAge, response.cacheTiming);
 }
 async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
@@ -195,12 +187,12 @@ const notes = {
 };
 function refreshFreshness<T>(section: CharacterAnalyticsSection<T>, completedAt: number) {
   if (section.data === null) return;
-  section.freshness = section.cacheExpires === null ? 'unknown' : Date.parse(section.cacheExpires) <= completedAt ? 'stale' : 'fresh';
+  section.freshness = analyticsCacheFreshness(section.retrievedAt, section.cacheExpires, completedAt);
   if (section.freshness !== 'fresh') {
     section.status = 'partial';
     section.message += section.freshness === 'stale'
       ? ' This response has reached its reported cache expiry; load again before relying on it.'
-      : ' EVE did not provide a usable cache expiry; freshness is unknown.';
+      : ' Source freshness could not be established at report completion.';
   }
 }
 
@@ -210,11 +202,17 @@ export function createCharacterAnalyticsReader(dependencies: Dependencies) {
   return async function read(user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<CharacterAnalytics> {
     const selected = args(input), now = dependencies.now ?? Date.now;
     if (!user || typeof user !== 'string') throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
-    signal.throwIfAborted();
+    const timeLimit = 55000, deadline = now() + timeLimit;
+    const timeout = AbortSignal.timeout(timeLimit), signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const stopped = () => signal.aborted || now() >= deadline;
+    const check = () => {
+      signal.throwIfAborted();
+      if (now() >= deadline) throw new EveError('The training request reached its time limit.', 504);
+    };
+    check();
     const connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId);
+    check();
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
-    signal.throwIfAborted();
     const unavailable = 'Load skills and training explicitly to read this character’s current data.';
     const result: CharacterAnalytics = {
       characterId: selected.characterId, generatedAt: new Date(now()).toISOString(), status: 'unavailable',
@@ -229,13 +227,13 @@ export function createCharacterAnalyticsReader(dependencies: Dependencies) {
         result[spec.key] = blank(spec.scope, 'needs_permission', 'This character has not granted this existing read permission. No additional access is requested automatically.');
         continue;
       }
-      if (signal.aborted || blocked) {
+      if (stopped() || blocked) {
         result[spec.key] = blank(spec.scope, 'unavailable', blocked || 'The request was cancelled or reached its time limit. Load again to retry.');
         continue;
       }
       try {
         const response = await abortable(() => dependencies.character(user, { characterId: selected.characterId, dataset: spec.dataset }, signal), signal);
-        signal.throwIfAborted();
+        check();
         if (!record(response) || response.characterId !== selected.characterId || response.dataset !== spec.dataset || response.entity !== undefined && response.entity !== 'character' || !overviewDate(response.retrievedAt) || !record(response.pagination) || response.pagination.kind !== 'none' || ['nextPage', 'after', 'before'].some(key => response.pagination && (response.pagination as Record<string, unknown>)[key] != null)) return invalid();
         const retrievedAt = overviewDate(response.retrievedAt)!;
         if (Date.parse(retrievedAt) > now() + 60000) return invalid();
@@ -243,9 +241,10 @@ export function createCharacterAnalyticsReader(dependencies: Dependencies) {
         if (spec.key === 'skills') result.skills = { ...metadata, data: skills(response.data) };
         else if (spec.key === 'queue') result.queue = { ...metadata, data: queue(response.data, now()) };
         else result.attributes = { ...metadata, data: attributes(response.data) };
+        check();
       } catch (error) {
         let status: CharacterAnalyticsStatus = 'unavailable', message: string;
-        if (signal.aborted) blocked = message = 'The request was cancelled or reached its time limit. Load again to retry.';
+        if (stopped()) blocked = message = 'The request was cancelled or reached its time limit. Load again to retry.';
         else if (error instanceof EveError && [401, 404, 409].includes(error.status)) blocked = message = 'The character connection changed or its authorization expired. Reload connection status and reconnect if needed.';
         else if (error instanceof EveError && error.status === 429) blocked = message = 'EVE is rate limiting requests. Wait before loading again; no automatic retry was made.';
         else if (error instanceof EveError && error.status === 403) message = 'EVE denied this read. Check the character’s granted read permission; no additional access is requested automatically.';
@@ -280,4 +279,7 @@ export function createCharacterAnalyticsReader(dependencies: Dependencies) {
   };
 }
 
-export const readCharacterAnalytics = createCharacterAnalyticsReader({ connections: listConnections, character: readCharacterData });
+export const readCharacterAnalytics = createCharacterAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

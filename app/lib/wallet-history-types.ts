@@ -12,6 +12,8 @@ export type WalletHistoryArgs = { characterId: number } & (
 export type WalletHistoryCapture = {
   /** Last journal read completion, before encrypting and committing history. */
   at: string;
+  /** Latest page completion when the clock moved backward before the capture finished. */
+  latestPageCompletedAt?: string;
   pagesRead: number;
   pagesAdvertised: number | null;
   entriesRead: number;
@@ -19,6 +21,7 @@ export type WalletHistoryCapture = {
   /** All advertised pages still do not establish a complete calendar period. */
   coverage: 'returned_pages' | 'partial' | 'unknown';
   freshness: 'fresh' | 'stale' | 'unknown';
+  /** Latest receipt timestamp among the accepted pages. */
   retrievedAt: string;
   cacheExpires: string | null;
 };

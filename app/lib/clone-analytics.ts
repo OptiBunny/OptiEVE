@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
 import type { ActiveImplantsData, CloneAnalytics, CloneAnalyticsRequest, CloneAnalyticsSection, CloneAnalyticsStatus, CloneImplant, JumpClonesData } from './clone-analytics-types';
 
 type Dependencies = {
@@ -66,14 +66,8 @@ function expiry(response: Record<string, unknown>, received: number): string | n
   if (!integer(age, 0, 604800)) return null;
   const maxAgeDirective = directives.find(value => /^\s*max-age(?=\s*(?:=|$))/i.test(value));
   const match = maxAgeDirective && /^\s*max-age=(\d+)\s*$/i.exec(maxAgeDirective), maxAge = match ? Number(match[1]) : null;
-  const cached = integer(maxAge, 0, 604800) && responseDate !== null && responseDate <= received + 60000
-    ? Math.min(responseDate + maxAge * 1000, received + (maxAge - age) * 1000) : null;
-  // An explicit max-age cannot fall back to Expires when its evidence is unusable.
-  if (maxAgeDirective && cached === null) return null;
-  const until = expires === null ? cached : cached === null ? expires : Math.min(expires, cached);
-  // Optional cache metadata must stay in the browser DTO's four-digit UTC-year domain.
-  const normalized = until === null ? null : new Date(until).toISOString();
-  return normalized?.length === 24 ? normalized : null;
+  if (maxAgeDirective && !integer(maxAge, 0, 604800)) return null;
+  return analyticsCacheExpiry(expires, responseDate, received, age, maxAge, response.cacheTiming);
 }
 async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
@@ -128,10 +122,10 @@ function jumpClones(data: unknown, received: number): JumpClonesData {
 }
 function refreshFreshness<T>(section: CloneAnalyticsSection<T>, completed: number) {
   if (section.data === null) return;
-  section.freshness = section.cacheExpires === null ? 'unknown' : Date.parse(section.cacheExpires) <= completed ? 'stale' : 'fresh';
+  section.freshness = analyticsCacheFreshness(section.retrievedAt, section.cacheExpires, completed);
   if (section.freshness !== 'fresh') {
     section.status = 'partial';
-    section.message += section.freshness === 'stale' ? ' This response has reached its reported cache expiry; refresh before relying on it.' : ' A usable cache expiry was not reported; freshness is unknown.';
+    section.message += section.freshness === 'stale' ? ' This response has reached its reported cache expiry; refresh before relying on it.' : ' Source freshness could not be established at report completion.';
   }
 }
 
@@ -198,4 +192,7 @@ export function createCloneAnalyticsReader(dependencies: Dependencies) {
     return result;
   };
 }
-export const readCloneAnalytics = createCloneAnalyticsReader({ connections: listConnections, character: readCharacterData });
+export const readCloneAnalytics = createCloneAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

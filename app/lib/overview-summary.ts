@@ -50,6 +50,36 @@ export function overviewDate(value: unknown): string | null {
   if (!Number.isFinite(time)) return null;
   return new Date(time).toISOString();
 }
+/** Callers supply their validated, normalized source timestamps. */
+export function analyticsCacheFreshness(retrievedAt: string | null, cacheExpires: string | null, evaluatedAt: number): 'fresh' | 'stale' | 'unknown' {
+  if (retrievedAt === null || cacheExpires === null || Date.parse(retrievedAt) > evaluatedAt) return 'unknown';
+  return Date.parse(cacheExpires) <= evaluatedAt ? 'stale' : 'fresh';
+}
+
+// RFC 9111 §4.2.3. Upstream Age and final-request transit both consume
+// freshness. The body may finish later, but it does not restart the lifetime.
+export function analyticsCacheExpiry(expiresAt: number | null, responseDate: number | null, completedAt: number, ageSeconds: number, maxAgeSeconds: number | null, timing: unknown): string | null {
+  let requestedAt = completedAt, headersAt = completedAt;
+  if (timing !== undefined) {
+    if (!record(timing) || !integer(timing.requestedAt) || !integer(timing.receivedAt) ||
+        timing.requestedAt > timing.receivedAt || timing.receivedAt > completedAt) return null;
+    requestedAt = timing.requestedAt;
+    headersAt = timing.receivedAt;
+  }
+  let until: number | null = null;
+  if (maxAgeSeconds !== null) {
+    if (responseDate === null || responseDate > headersAt + 60000) return null;
+    until = Math.min(responseDate + maxAgeSeconds * 1000, requestedAt + (maxAgeSeconds - ageSeconds) * 1000);
+  }
+  if (expiresAt !== null) {
+    const lifetime = expiresAt - (responseDate ?? headersAt);
+    const adjusted = Math.min(expiresAt, requestedAt + lifetime - ageSeconds * 1000);
+    until = until === null ? adjusted : Math.min(until, adjusted);
+  }
+  const normalized = until === null ? null : new Date(until).toISOString();
+  return normalized?.length === 24 ? normalized : null;
+}
+
 function date(value: unknown): number {
   const parsed = overviewDate(value);
   return parsed ? Date.parse(parsed) : invalid();
@@ -112,8 +142,27 @@ export function freelanceRows(data: unknown, maximum = 10000) {
   });
 }
 
+// The prepared schedules contain only sorted timestamps and accepted aggregates.
+type PreparedSummary = OverviewSummary | ((asOf: number) => OverviewSummary);
+
+function atOrBefore(sorted: number[], time: number): number {
+  let left = 0, right = sorted.length;
+  while (left < right) {
+    const middle = Math.floor((left + right) / 2);
+    if (sorted[middle] <= time) left = middle + 1;
+    else right = middle;
+  }
+  return left;
+}
+const ascending = (a: number, b: number) => a - b;
+
 export function summarizeOverview(id: OverviewSectionId, data: unknown, now: number, personal = true): OverviewSummary {
   if (!Number.isFinite(now)) return invalid();
+  const prepared = prepareOverviewSummary(id, data, personal);
+  return typeof prepared === 'function' ? prepared(now) : prepared;
+}
+
+export function prepareOverviewSummary(id: OverviewSectionId, data: unknown, personal = true): PreparedSummary {
   if (id === 'wallet') {
     if (!personal) {
       const divisions = rows(data, 'division').sort((a, b) => Number(a.division) - Number(b.division));
@@ -131,57 +180,84 @@ export function summarizeOverview(id: OverviewSectionId, data: unknown, now: num
     return { metrics: [isk('Wallet balance', data)], message: 'Available character wallet balance. Assets, escrow and corporation wallets are separate; this is not net worth or profit.' };
   }
   if (id === 'training') {
-    const queue = rows(data, 'queue_position').sort((a, b) => Number(a.queue_position) - Number(b.queue_position));
+    const queue = rows(data, 'queue_position');
     const dates = queue.map(row => {
       if (!integer(row.skill_id, 1) || !integer(row.finished_level, 1) || row.finished_level > 5) return invalid();
       const start = optionalDate(row.start_date), finish = optionalDate(row.finish_date);
       if (start !== null && finish !== null && finish < start) return invalid();
       return finish;
     });
-    const future = dates.filter((value): value is number => value !== null && value > now).sort((a, b) => a - b);
-    const undated = dates.filter(value => value === null).length;
-    const metrics: OverviewMetric[] = [count('Queue entries returned', queue.length), count('Finished by schedule', dates.filter(value => value !== null && value <= now).length), count('Entries without an end time', undated)];
-    if (future.length) metrics.push({ label: 'Next scheduled completion', value: new Date(future[0]).toISOString(), unit: 'datetime' });
-    if (future.length && !undated) metrics.push({ label: 'Last scheduled completion', value: new Date(future[future.length - 1]).toISOString(), unit: 'datetime' });
-    return { metrics, message: undated ? 'Some entries have no end time; training may be paused or unscheduled. No full queue horizon is inferred.' : 'Dates describe the returned training schedule, not confirmed skill completion. EVE may update skill state after the next game login.' };
+    const finishes = dates.filter((value): value is number => value !== null).sort(ascending);
+    const total = dates.length, undated = total - finishes.length;
+    return asOf => {
+      const finished = atOrBefore(finishes, asOf);
+      const metrics: OverviewMetric[] = [count('Queue entries returned', total), count('Finished by schedule', finished), count('Entries without an end time', undated)];
+      if (finished < finishes.length) {
+        metrics.push({ label: 'Next scheduled completion', value: new Date(finishes[finished]).toISOString(), unit: 'datetime' });
+        if (!undated) metrics.push({ label: 'Last scheduled completion', value: new Date(finishes[finishes.length - 1]).toISOString(), unit: 'datetime' });
+      }
+      return { metrics, message: undated ? 'Some entries have no end time; training may be paused or unscheduled. No full queue horizon is inferred.' : 'Dates describe the returned training schedule, not confirmed skill completion. EVE may update skill state after the next game login.' };
+    };
   }
   if (id === 'orders') {
     const all = rows(data, 'order_id');
     for (const row of all) {
-      if (typeof row.is_corporation !== 'boolean' || (row.is_buy_order !== undefined && typeof row.is_buy_order !== 'boolean') || !money(row.price) || !integer(row.volume_remain) || !integer(row.volume_total) || row.volume_remain > row.volume_total || !integer(row.duration, 1) || row.duration > 365 || (row.escrow !== undefined && !money(row.escrow))) return invalid();
+      if (typeof row.is_corporation !== 'boolean') return invalid();
+      if (personal && row.is_corporation) continue;
+      if ((row.is_buy_order !== undefined && typeof row.is_buy_order !== 'boolean') || !money(row.price) || !integer(row.volume_remain) || !integer(row.volume_total) || row.volume_remain > row.volume_total || !integer(row.duration, 1) || row.duration > 365 || (row.escrow !== undefined && !money(row.escrow))) return invalid();
       date(row.issued);
     }
     const selected = personal ? all.filter(row => !row.is_corporation) : all;
     // The character-order response has an optional boolean; ESI omits it when false.
     // https://developers.eveonline.com/blog/esi-and-optional-booleans
     const buys = selected.filter(row => row.is_buy_order === true), sells = selected.filter(row => row.is_buy_order !== true);
-    const pastExpiry = selected.filter(row => date(row.issued) + Number(row.duration) * 86400000 <= now).length;
+    const expiries = selected.map(row => date(row.issued) + Number(row.duration) * 86400000).sort(ascending);
     const metrics = [count('Personal buy orders', buys.length), count('Personal sell orders', sells.length), isk('Remaining sell asking value', sum(sells.map(row => notional(row.price as number, row.volume_remain as number)))), isk('Remaining buy bid value', sum(buys.map(row => notional(row.price as number, row.volume_remain as number))))];
     if (buys.every(row => row.escrow !== undefined)) metrics.push(isk('Buy-order escrow', sum(buys.map(row => Number(row.escrow)))));
     if (personal && selected.length !== all.length) metrics.push(count('Corporation orders excluded', all.length - selected.length));
-    if (pastExpiry) metrics.push(count('Past stated expiry', pastExpiry));
-    return { metrics, message: 'Values use remaining quantity and quoted price; they are not proceeds, profit or guaranteed fills. Corporation orders are excluded.' + (buys.some(row => row.escrow === undefined) ? ' Escrow is unavailable because EVE omitted it for one or more buy orders.' : '') + (pastExpiry ? ' Some returned orders are past their stated expiry; the feed may be delayed.' : '') };
+    const message = 'Values use remaining quantity and quoted price; they are not proceeds, profit or guaranteed fills. Corporation orders are excluded.' + (buys.some(row => row.escrow === undefined) ? ' Escrow is unavailable because EVE omitted it for one or more buy orders.' : '');
+    return asOf => {
+      const pastExpiry = atOrBefore(expiries, asOf);
+      return pastExpiry ? { metrics: [...metrics, count('Past stated expiry', pastExpiry)], message: message + ' Some returned orders are past their stated expiry; the feed may be delayed.' } : { metrics, message };
+    };
   }
   if (id === 'industry') {
     const jobs = rows(data, 'job_id');
     const allowed = ['active', 'cancelled', 'delivered', 'paused', 'ready', 'reverted'];
+    const starts: number[] = [], ends: number[] = [];
+    let ready = 0, paused = 0;
     for (const job of jobs) {
       if (typeof job.status !== 'string' || !allowed.includes(job.status)) return invalid();
-      if (date(job.end_date) < date(job.start_date)) return invalid();
+      const start = date(job.start_date), end = date(job.end_date);
+      if (end < start) return invalid();
+      if (job.status === 'active') { starts.push(start); ends.push(end); }
+      if (job.status === 'ready') ready++;
+      if (job.status === 'paused') paused++;
     }
-    const ready = jobs.filter(row => row.status === 'ready').length;
-    const active = jobs.filter(row => row.status === 'active');
-    return { metrics: [count('Jobs returned', jobs.length), count('Running by schedule', active.filter(row => date(row.start_date) <= now && date(row.end_date) > now).length), count('Active before scheduled start', active.filter(row => date(row.start_date) > now).length), count('Ready according to EVE', ready), count('Active past scheduled end', active.filter(row => date(row.end_date) <= now).length), count('Paused jobs', jobs.filter(row => row.status === 'paused').length)], message: 'Completed jobs are not requested. Provider status and scheduled times are separate evidence. An active job before its scheduled start is not counted as running; an active job past its scheduled end may be awaiting an EVE update. Neither schedule nor status proves delivery or output ownership.' };
+    starts.sort(ascending); ends.sort(ascending);
+    const total = jobs.length;
+    return asOf => {
+      const started = atOrBefore(starts, asOf), ended = atOrBefore(ends, asOf);
+      return { metrics: [count('Jobs returned', total), count('Running by schedule', started - ended), count('Active before scheduled start', starts.length - started), count('Ready according to EVE', ready), count('Active past scheduled end', ended), count('Paused jobs', paused)], message: 'Completed jobs are not requested. Provider status and scheduled times are separate evidence. An active job before its scheduled start is not counted as running; an active job past its scheduled end may be awaiting an EVE update. Neither schedule nor status proves delivery or output ownership.' };
+    };
   }
   if (id === 'contracts') {
     const contracts = rows(data, 'contract_id');
     const statuses = ['outstanding', 'in_progress', 'finished_issuer', 'finished_contractor', 'finished', 'cancelled', 'rejected', 'failed', 'deleted', 'reversed'];
+    const expiries: number[] = [];
+    let inProgress = 0;
     for (const contract of contracts) {
       if (typeof contract.status !== 'string' || !statuses.includes(contract.status)) return invalid();
-      date(contract.date_expired);
+      const expiry = date(contract.date_expired);
+      if (contract.status === 'outstanding') expiries.push(expiry);
+      if (contract.status === 'in_progress') inProgress++;
     }
-    const outstanding = contracts.filter(row => row.status === 'outstanding');
-    return { metrics: [count('Contracts in this page', contracts.length), count('Outstanding before expiry', outstanding.filter(row => date(row.date_expired) > now).length), count('Outstanding expiring within 24h', outstanding.filter(row => date(row.date_expired) > now && date(row.date_expired) <= now + 86400000).length), count('Outstanding past stated expiry', outstanding.filter(row => date(row.date_expired) <= now).length), count('In progress', contracts.filter(row => row.status === 'in_progress').length)], message: 'Counts describe the selected contract feed and page, not ownership or profit. Offer expiration is not an accepted courier contract’s delivery deadline.' };
+    expiries.sort(ascending);
+    const total = contracts.length;
+    return asOf => {
+      const past = atOrBefore(expiries, asOf);
+      return { metrics: [count('Contracts in this page', total), count('Outstanding before expiry', expiries.length - past), count('Outstanding expiring within 24h', atOrBefore(expiries, asOf + 86400000) - past), count('Outstanding past stated expiry', past), count('In progress', inProgress)], message: 'Counts describe the selected contract feed and page, not ownership or profit. Offer expiration is not an accepted courier contract’s delivery deadline.' };
+    };
   }
   if (id === 'projects') {
     if (!record(data)) return invalid();
@@ -192,10 +268,15 @@ export function summarizeOverview(id: OverviewSectionId, data: unknown, now: num
   }
   if (id === 'extractions') {
     const all = extractionRows(data);
-    const arrivals = all.map(row => Date.parse(row.arrival)).filter(value => value > now).sort((a, b) => a - b);
-    const metrics: OverviewMetric[] = [count('Extractions in this page', all.length), count('Starts still pending', all.filter(row => Date.parse(row.start) > now).length), count('Arrivals still pending', all.filter(row => Date.parse(row.start) <= now && Date.parse(row.arrival) > now).length), count('Arrival passed before natural fracture', all.filter(row => Date.parse(row.arrival) <= now && Date.parse(row.decay) > now).length), count('Natural fracture time passed', all.filter(row => Date.parse(row.decay) <= now).length)];
-    if (arrivals.length) metrics.push({ label: 'Next scheduled chunk arrival (UTC)', value: new Date(arrivals[0]).toISOString(), unit: 'datetime' });
-    return { metrics, message: 'Counts classify the returned extraction schedule at load time. Arrival means a chunk is scheduled to be available for fracturing; natural fracture is the automatic fracture time if it was not fractured earlier. Neither timestamp proves ore is available, mined or depleted, and no yield or value is inferred.' };
+    const starts = all.map(row => Date.parse(row.start)).sort(ascending);
+    const arrivals = all.map(row => Date.parse(row.arrival)).sort(ascending);
+    const decays = all.map(row => Date.parse(row.decay)).sort(ascending);
+    return asOf => {
+      const started = atOrBefore(starts, asOf), arrived = atOrBefore(arrivals, asOf), decayed = atOrBefore(decays, asOf);
+      const metrics: OverviewMetric[] = [count('Extractions in this page', starts.length), count('Starts still pending', starts.length - started), count('Arrivals still pending', started - arrived), count('Arrival passed before natural fracture', arrived - decayed), count('Natural fracture time passed', decayed)];
+      if (arrived < arrivals.length) metrics.push({ label: 'Next scheduled chunk arrival (UTC)', value: new Date(arrivals[arrived]).toISOString(), unit: 'datetime' });
+      return { metrics, message: 'Counts classify the returned extraction schedule at load time. Arrival means a chunk is scheduled to be available for fracturing; natural fracture is the automatic fracture time if it was not fractured earlier. Neither timestamp proves ore is available, mined or depleted, and no yield or value is inferred.' };
+    };
   }
   if (id === 'freelance') {
     const all = freelanceRows(data, personal ? 10000 : 100);

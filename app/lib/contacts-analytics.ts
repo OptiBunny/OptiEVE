@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { buildCharacterRequest } from './character-data';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { Contact, ContactLabel, ContactType, ContactsAnalytics, ContactsAnalyticsArgs, ContactsEvidenceStatus, ContactsFreshness } from './contacts-analytics-types';
 
@@ -124,7 +124,7 @@ function labelsSource(accepted: ReturnType<typeof envelope>): ContactsAnalytics[
 }
 function finish(result: ContactsAnalytics, at: number): ContactsAnalytics {
   result.generatedAt = new Date(at).toISOString();
-  for (const source of [result.contacts, result.labels]) if (source.data !== null) source.freshness.state = source.freshness.cacheExpires === null ? 'unknown' : Date.parse(source.freshness.cacheExpires) <= at ? 'stale' : 'fresh';
+  for (const source of [result.contacts, result.labels]) if (source.data !== null) source.freshness.state = analyticsCacheFreshness(source.freshness.retrievedAt, source.freshness.cacheExpires, at);
   if (result.contacts.data !== null) {
     const { summary } = result.contacts.data;
     result.contacts.status = result.contacts.freshness.state === 'fresh' && result.contacts.coverage.page === 1 && result.contacts.coverage.pages === 1 && summary.otherTypes === 0 && summary.unknownBlocked === 0 && summary.missingLabelAssignments === 0 ? 'ready' : 'partial';
@@ -174,4 +174,7 @@ export function createContactsAnalyticsReader(dependencies: Dependencies) {
     catch { return signal.aborted || now() >= deadline ? cancelled() : blank(selected, now(), 'error', 'Contacts evidence exceeded the accepted response format or limits. No partial projection was returned.'); }
   };
 }
-export const getContactsAnalytics = createContactsAnalyticsReader({ connections: listConnections, character: readCharacterData });
+export const getContactsAnalytics = createContactsAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

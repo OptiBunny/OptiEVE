@@ -4,9 +4,11 @@ import {
   walletActivityFormat, walletActivityProject, walletActivityBucket, accumulateWalletActivity,
   walletActivityDate, walletActivityExpiry, walletActivityPrecisionPolicy,
 } from './wallet-analytics';
-import { walletHistoryStorage, WALLET_HISTORY_SCOPE, type WalletHistoryStorage, type WalletHistoryOwner } from './wallet-history-storage';
+import { walletHistoryStorage, WalletHistoryFullError, WALLET_HISTORY_SCOPE, type WalletHistoryStorage, type WalletHistoryOwner } from './wallet-history-storage';
 import type { WalletActivityCategoryId, WalletActivityTotals } from './wallet-analytics-types';
 import type { WalletHistoryArgs, WalletHistoryCapture, WalletHistoryDays, WalletHistoryReportDays, WalletHistoryView } from './wallet-history-types';
+
+export { WalletHistoryFullError };
 
 const MAX_EVENTS = 10000, MAX_PAGES = 4, DAY = 86400000;
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -16,7 +18,7 @@ const reportDays = (value: unknown): value is WalletHistoryReportDays => value =
 const ownKeys = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).every(key => keys.includes(key));
 type Event = { id: number; date: string; amount: string | null; category: WalletActivityCategoryId };
 type Payload = { version: 1; events: Event[]; lastCapture: WalletHistoryCapture | null };
-type Dependencies = { storage: WalletHistoryStorage; journal: (user: string, args: ReadArgs, signal?: AbortSignal) => Promise<unknown>; now?: () => number; generation?: () => string };
+type Dependencies = { storage: WalletHistoryStorage; journal: (user: string, args: ReadArgs, signal?: AbortSignal, options?: { maxResponseBytes?: number; includeCacheTiming?: boolean }) => Promise<unknown>; now?: () => number; generation?: () => string };
 const empty = (): Payload => ({ version: 1, events: [], lastCapture: null });
 const badData = () => new EveError('The wallet history source could not be validated safely. No new events were saved.', 502);
 const changed = () => new EveError('The connection or history settings changed during this request. Reload history before trying again.', 409);
@@ -48,10 +50,16 @@ function storedAmount(value: string) {
   return amount;
 }
 function validCapture(value: unknown): value is WalletHistoryCapture {
-  if (!record(value) || !ownKeys(value, ['at', 'pagesRead', 'pagesAdvertised', 'entriesRead', 'addedEntries', 'coverage', 'freshness', 'retrievedAt', 'cacheExpires']) ||
+  if (!record(value) || !ownKeys(value, ['at', 'latestPageCompletedAt', 'pagesRead', 'pagesAdvertised', 'entriesRead', 'addedEntries', 'coverage', 'freshness', 'retrievedAt', 'cacheExpires']) ||
       !walletActivityDate(value.at) || !walletActivityDate(value.retrievedAt) || !integer(value.pagesRead, 1, MAX_PAGES) || value.pagesAdvertised !== null && !integer(value.pagesAdvertised) ||
       !integer(value.entriesRead, 0, MAX_EVENTS) || !integer(value.addedEntries, 0, value.entriesRead) || !['returned_pages', 'partial', 'unknown'].includes(String(value.coverage)) ||
       !['fresh', 'stale', 'unknown'].includes(String(value.freshness)) || value.cacheExpires !== null && !walletActivityDate(value.cacheExpires)) return false;
+  if (value.latestPageCompletedAt !== undefined) {
+    const observed = walletActivityDate(value.latestPageCompletedAt);
+    if (!observed) return false;
+    const difference = Date.parse(observed) - Date.parse(value.at as string);
+    if (difference <= 0 || difference > 60000) return false;
+  }
   if (value.pagesAdvertised === null ? value.coverage !== 'unknown' || value.pagesRead !== 1 : value.pagesRead > value.pagesAdvertised || value.coverage !== (value.pagesRead === value.pagesAdvertised ? 'returned_pages' : 'partial')) return false;
   return true;
 }
@@ -75,7 +83,14 @@ async function cancellable<T>(work: () => Promise<T>, signal: AbortSignal): Prom
 }
 function retained(payload: Payload, retentionDays: WalletHistoryDays, at: number): Payload {
   const cutoff = at - retentionDays * DAY;
-  return { ...payload, events: payload.events.filter(event => Date.parse(event.date) >= cutoff && Date.parse(event.date) <= at + 60000), lastCapture: payload.lastCapture && Date.parse(payload.lastCapture.at) >= cutoff ? payload.lastCapture : null };
+  const capture = payload.lastCapture && Date.parse(payload.lastCapture.at) >= cutoff ? payload.lastCapture : null;
+  // Apply the same observation rule to saved captures when an older installation is upgraded.
+  return {
+    ...payload,
+    events: payload.events.filter(event => Date.parse(event.date) >= cutoff && Date.parse(event.date) <= at + 60000),
+    lastCapture: capture && Date.parse(capture.retrievedAt) > Date.parse(capture.at)
+      ? { ...capture, freshness: 'unknown' } : capture,
+  };
 }
 function observedDifference(current: WalletActivityTotals, previous: WalletActivityTotals): { incomingISK: string; outgoingISK: string; netISK: string } {
   const difference = (key: keyof WalletActivityTotals) => {
@@ -135,18 +150,20 @@ function view(characterId: number, owner: WalletHistoryOwner, payload: Payload, 
 async function capture(user: string, characterId: number, payload: Payload, retentionDays: WalletHistoryDays, deps: Dependencies, signal: AbortSignal): Promise<Payload> {
   const now = deps.now ?? Date.now, observed = new Map<number, Event>(), expiryTimes: Array<number | null> = [];
   let advertised: number | null = null, page = 1, retrievedAt = '', lastModified: unknown = undefined;
+  let latestPageCompletion = -Infinity;
   for (; page <= MAX_PAGES; page++) {
-    const result = await cancellable(() => deps.journal(user, { characterId, entity: 'character', dataset: 'wallet_journal', page }, signal), signal);
+    const result = await cancellable(() => deps.journal(user, { characterId, entity: 'character', dataset: 'wallet_journal', page }, signal, { maxResponseBytes: 2 * 1024 * 1024, includeCacheTiming: true }), signal);
     const completed = now();
+    latestPageCompletion = Math.max(latestPageCompletion, completed);
     if (!record(result) || result.characterId !== characterId || result.entity !== 'character' || result.dataset !== 'wallet_journal' || result.page !== page || result.corporationId != null || result.division != null ||
         result.pages !== null && (!integer(result.pages) || result.pages < page) || !Array.isArray(result.data) || result.data.length > 2500) throw badData();
     const received = walletActivityDate(result.retrievedAt);
-    if (!received || Date.parse(received) > completed + 60000 || received < retrievedAt) throw badData();
+    if (!received || Date.parse(received) > completed + 60000 || retrievedAt && Date.parse(retrievedAt) - Date.parse(received) > 60000) throw badData();
     if (page === 1) { advertised = result.pages as number | null; lastModified = result.lastModified; }
     else if (advertised !== result.pages || result.lastModified !== lastModified) throw new EveError('EVE journal pages changed while capturing. No events were saved; retry this capture.', 409);
     const more = advertised === null ? null : page < advertised;
     if (result.nextPage !== (more === true ? page + 1 : null) || result.pageLimit !== undefined && result.pageLimit !== 500 || result.morePagesAvailable !== undefined && result.morePagesAvailable !== more || result.pageLimitReached !== undefined && result.pageLimitReached !== false) throw badData();
-    retrievedAt = received;
+    if (received > retrievedAt) retrievedAt = received;
     const expires = walletActivityExpiry(result, Date.parse(received));
     expiryTimes.push(expires === null ? null : Date.parse(expires));
     for (const raw of result.data) {
@@ -161,6 +178,7 @@ async function capture(user: string, characterId: number, payload: Payload, rete
   }
   signal.throwIfAborted();
   const completed = now(), previous = retained(payload, retentionDays, completed), merged = new Map(previous.events.map(event => [event.id, event]));
+  if (latestPageCompletion > completed + 60000 || Date.parse(retrievedAt) > completed + 60000) throw badData();
   let addedEntries = 0;
   for (const event of observed.values()) {
     if (Date.parse(event.date) < completed - retentionDays * DAY) continue;
@@ -168,11 +186,12 @@ async function capture(user: string, characterId: number, payload: Payload, rete
     if (prior && (prior.date !== event.date || prior.amount !== event.amount || prior.category !== event.category)) throw new EveError('An existing journal event conflicts with this capture. No events were saved.', 409);
     if (!prior) { merged.set(event.id, event); addedEntries++; }
   }
-  if (merged.size > MAX_EVENTS) throw new EveError('Private history storage is full. Shorten retention or clear history before capturing again. No new events were saved.', 409);
+  if (merged.size > MAX_EVENTS) throw new WalletHistoryFullError();
   const known = expiryTimes.filter((value): value is number => value !== null), minimum = known.length ? Math.min(...known) : null;
-  const freshness = known.some(value => value <= completed) ? 'stale' : known.length !== expiryTimes.length ? 'unknown' : 'fresh';
+  const freshness = minimum !== null && minimum <= Math.max(latestPageCompletion, completed) ? 'stale' : known.length !== expiryTimes.length ? 'unknown' : 'fresh';
   return { version: 1, events: [...merged.values()].sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id), lastCapture: {
     at: new Date(completed).toISOString(), pagesRead: page, pagesAdvertised: advertised, entriesRead: observed.size, addedEntries,
+    ...(latestPageCompletion > completed ? { latestPageCompletedAt: new Date(latestPageCompletion).toISOString() } : {}),
     coverage: advertised === null ? 'unknown' : page === advertised ? 'returned_pages' : 'partial', freshness,
     retrievedAt, cacheExpires: minimum === null || freshness === 'unknown' ? null : new Date(minimum).toISOString(),
   } };
@@ -223,4 +242,4 @@ export function createWalletHistoryService(deps: Dependencies) {
     return view(args.characterId, current, currentGrant ? payload : empty(), 30, now(), message);
   };
 }
-export const runWalletHistory = createWalletHistoryService({ storage: walletHistoryStorage, journal: (user, args, signal) => readEve(user, args, signal, { maxResponseBytes: 2 * 1024 * 1024 }) });
+export const runWalletHistory = createWalletHistoryService({ storage: walletHistoryStorage, journal: readEve });

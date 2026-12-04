@@ -1,5 +1,5 @@
 import { EveError, listConnections, readEve, type ReadArgs } from './eve';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { AnalyticsOrder, OrderAnalytics } from './order-analytics-types';
 
@@ -55,13 +55,8 @@ function expiry(response: Record<string, unknown>, received: number): string | n
   if (!integer(age, 0, 604800)) return null;
   const maxAgeDirective = directives.find(value => /^\s*max-age(?=\s*(?:=|$))/i.test(value));
   const match = maxAgeDirective && /^\s*max-age=(\d+)\s*$/i.exec(maxAgeDirective), maxAge = match ? Number(match[1]) : null;
-  const cached = integer(maxAge, 0, 604800) && date !== null && date <= received + 60000 ? Math.min(date + maxAge * 1000, received + (maxAge - age) * 1000) : null;
-  // An explicit max-age cannot fall back to Expires when its evidence is unusable.
-  if (maxAgeDirective && cached === null) return null;
-  const until = expires === null ? cached : cached === null ? expires : Math.min(expires, cached);
-  // Optional cache metadata must stay in the browser DTO's four-digit UTC-year domain.
-  const normalized = until === null ? null : new Date(until).toISOString();
-  return normalized?.length === 24 ? normalized : null;
+  if (maxAgeDirective && !integer(maxAge, 0, 604800)) return null;
+  return analyticsCacheExpiry(expires, date, received, age, maxAge, response.cacheTiming);
 }
 async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted(); let cancel: () => void = () => {};
@@ -92,10 +87,10 @@ function coverage(selected: Selection, response: Record<string, unknown>): Order
   if (response.nextPage !== nextPage || response.pageLimit !== undefined && response.pageLimit !== 500 || response.morePagesAvailable !== undefined && response.morePagesAvailable !== more || response.pageLimitReached !== undefined && response.pageLimitReached !== pageLimitReached) return invalid();
   return { kind: pages === null ? 'unknown' : page === 1 && pages === 1 ? 'complete_returned_response' : 'partial', page, pages, nextPage, previousPage: page > 1 ? page - 1 : null, pageLimitReached, rows: 0 };
 }
-function summarize(selected: Selection, response: unknown, completed: number): OrderAnalytics {
+function summarize(selected: Selection, response: unknown, now: () => number): OrderAnalytics {
   if (!record(response) || response.characterId !== selected.characterId || response.entity !== selected.entity || response.dataset !== 'orders' ||
       selected.entity === 'corporation' && !integer(response.corporationId, 1) || selected.entity === 'character' && response.corporationId != null || !Array.isArray(response.data) || response.data.length > 5000) return invalid();
-  const retrievedAt = timestamp(response.retrievedAt); if (!retrievedAt || Date.parse(retrievedAt) > completed + 60000) return invalid();
+  const retrievedAt = timestamp(response.retrievedAt); if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return invalid();
   const selectedCoverage = coverage(selected, response), seen = new Set<number>(), orders: AnalyticsOrder[] = [];
   let excludedCorporationOrders = 0;
   for (const row of response.data) {
@@ -116,12 +111,13 @@ function summarize(selected: Selection, response: unknown, completed: number): O
       unitPrice: String(row.price), remainingQuantity: row.volume_remain, originalQuantity: row.volume_total, minimumVolume: row.min_volume as number | undefined ?? null, issuedAt, durationDays: row.duration, expiresAt });
   }
   orders.sort((a, b) => a.expiresAt.localeCompare(b.expiresAt) || a.orderId - b.orderId);
+  const completed = now();
   const summary = { orders: orders.length, types: new Set(orders.map(row => row.typeId)).size, buy: orders.filter(row => row.side === 'buy').length, sell: orders.filter(row => row.side === 'sell').length,
     unknownSide: orders.filter(row => row.side === 'unknown').length, excludedCorporationOrders,
     pastReportedExpiry: orders.filter(row => Date.parse(row.expiresAt) <= completed).length, dueWithin24h: orders.filter(row => Date.parse(row.expiresAt) > completed && Date.parse(row.expiresAt) <= completed + 86400000).length,
     unmappedTypes: orders.filter(row => !row.mapped).length };
   const cacheExpires = expiry(response, Date.parse(retrievedAt));
-  const freshness: OrderAnalytics['freshness'] = { state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= completed ? 'stale' : 'fresh', retrievedAt, cacheExpires, lastModified: headerTime(response.lastModified) === null ? null : new Date(headerTime(response.lastModified)!).toISOString() };
+  const freshness: OrderAnalytics['freshness'] = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires, lastModified: headerTime(response.lastModified) === null ? null : new Date(headerTime(response.lastModified)!).toISOString() };
   const complete = selectedCoverage.kind === 'complete_returned_response' && freshness.state === 'fresh' && summary.unknownSide === 0 && summary.unmappedTypes === 0;
   return { ...blank(selected, completed, complete ? 'ready' : 'partial', (selected.entity === 'character' ? 'One personal order response. ' : `Corporation order page ${selected.page}${selectedCoverage.pages === null ? '; page count unknown' : ` of ${selectedCoverage.pages}`}. `) + `Charts cover ${orders.length} included orders; source freshness is ${freshness.state}.`),
     corporationId: selected.entity === 'corporation' ? response.corporationId as number : null, coverage: { ...selectedCoverage, rows: response.data.length }, freshness, summary, orders };
@@ -131,17 +127,24 @@ export function createOrderAnalyticsReader(dependencies: Dependencies) {
   return async (user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<OrderAnalytics> => {
     const selected = validateOrderAnalyticsArgs(input), now = dependencies.now ?? Date.now;
     if (typeof user !== 'string' || !user) throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const budget = 55000, deadline = now() + budget, timer = AbortSignal.timeout(budget);
+    const signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
+    const expired = (at = now()) => signal.aborted || at >= deadline;
+    const timedOut = () => blank(selected, now(), 'unavailable', 'The order request was cancelled or reached its time limit. Refresh to try again.');
     signal.throwIfAborted(); let connection: { characterId: number; scopes: string[] } | undefined;
     try { connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId); }
-    catch { return blank(selected, now(), 'unavailable', signal.aborted ? 'The order request was cancelled or reached its time limit.' : 'Connection status could not be checked. Refresh to try again.'); }
+    catch { return expired() ? timedOut() : blank(selected, now(), 'unavailable', 'Connection status could not be checked. Refresh to try again.'); }
+    if (expired()) return timedOut();
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     if (!connection.scopes.includes(scopes[selected.entity])) return blank(selected, now(), 'needs_permission', 'This character has not granted the required order read permission. Review Connections; no access is added automatically.');
     try {
       const args: ReadArgs = { characterId: selected.characterId, entity: selected.entity, dataset: 'orders', ...(selected.page !== null ? { page: selected.page } : {}) };
-      return summarize(selected, await abortable(() => dependencies.orders(user, args, signal), signal), now());
+      const response = await abortable(() => dependencies.orders(user, args, signal), signal);
+      if (expired()) return timedOut();
+      const result = summarize(selected, response, now);
+      return expired() ? timedOut() : result;
     } catch (error) {
-      if (signal.aborted) return blank(selected, now(), 'unavailable', 'The order request was cancelled or reached its time limit. Refresh to try again.');
+      if (expired()) return timedOut();
       if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selected, now(), 'unavailable', 'The connection changed or its authorization expired. Reload connection status before trying again.');
       if (error instanceof EveError && error.status === 403) return blank(selected, now(), 'unavailable', selected.entity === 'corporation' ? 'EVE denied this read. Check the corporation order permission and Accountant or Trader role.' : 'EVE denied this read. Check the character order permission.');
       if (error instanceof EveError && error.status === 429) return blank(selected, now(), 'unavailable', 'EVE is rate limiting requests. Wait before refreshing; no automatic retry was made.');
@@ -149,4 +152,7 @@ export function createOrderAnalyticsReader(dependencies: Dependencies) {
     }
   };
 }
-export const readOrderAnalytics = createOrderAnalyticsReader({ connections: listConnections, orders: readEve });
+export const readOrderAnalytics = createOrderAnalyticsReader({
+  connections: listConnections,
+  orders: (user, args, signal) => readEve(user, args, signal, { includeCacheTiming: true }),
+});

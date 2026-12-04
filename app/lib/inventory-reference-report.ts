@@ -8,7 +8,8 @@ type PricedType = {
   averagePriceISK: string; referenceISK: string;
 };
 export type InventoryReferenceReport = Omit<InventoryReferenceAnalytics, 'inventory' | 'types' | 'categories'> & {
-  inventory: Omit<Inventory, 'types' | 'groups' | 'categories' | 'locations' | 'limitations' | 'summary'> & {
+  inventory: Omit<Inventory, 'types' | 'groups' | 'categories' | 'locations' | 'limitations' | 'summary' | 'coverage'> & {
+    coverage: Omit<Inventory['coverage'], 'records'> & { records: number | null };
     summary: Omit<NonNullable<Inventory['summary']>, 'locations'> | null;
   };
   topPricedTypes: PricedType[];
@@ -47,7 +48,7 @@ export function projectInventoryReferenceReport(value: InventoryReferenceAnalyti
       characterId: inventory.characterId, entity: inventory.entity, corporationId: inventory.corporationId,
       generatedAt: inventory.generatedAt, status: inventory.status, message: inventory.message, scope: inventory.scope,
       coverage: { kind: coverage.kind, page: coverage.page, pages: coverage.pages, nextPage: coverage.nextPage, previousPage: coverage.previousPage,
-        pageLimitReached: coverage.pageLimitReached, records: coverage.records },
+        pageLimitReached: coverage.pageLimitReached, records: available ? coverage.records : null },
       freshness: { state: freshness.state, retrievedAt: freshness.retrievedAt, cacheExpires: freshness.cacheExpires, lastModified: freshness.lastModified },
       summary: inventory.summary === null ? null : { records: inventory.summary.records, types: inventory.summary.types,
         singletonRecords: inventory.summary.singletonRecords, blueprintCopyRecords: inventory.summary.blueprintCopyRecords,

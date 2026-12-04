@@ -5,6 +5,7 @@ const COMPATIBILITY = '2026-10-31';
 const MAX_QUANTITY = 1_000_000_000_000;
 const DAY = 86_400_000;
 export class ManufacturingMarketError extends Error {}
+export class ManufacturingMarketNotFoundError extends ManufacturingMarketError {}
 const fail = (message = 'EVE returned public data that could not be validated safely.'): never => { throw new ManufacturingMarketError(message); };
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const integer = (v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
@@ -96,25 +97,24 @@ function cacheDirectives(control: string): string[] | null {
   parts.push(control.slice(start));
   return parts;
 }
-function sourceHeaders(url: string, headers: Headers, now: number): ManufacturingPublicSource {
-  const expiry = headerDate(headers.get('expires'), now), date = headerDate(headers.get('date'), now);
+function sourceHeaders(url: string, headers: Headers, requestedAt: number, receivedAt: number, retrievedAt: number): ManufacturingPublicSource {
+  const expires = headerDate(headers.get('expires'), receivedAt), date = headerDate(headers.get('date'), receivedAt);
   const control = headers.get('cache-control'), cleanControl = control && control.length <= 256 && !/[\x00-\x1f\x7f]/.test(control) ? control : null;
   const directives = cacheDirectives(cleanControl ?? '');
   const ageText = headers.get('age'), age = ageText === null ? 0 : /^\d+$/.test(ageText) ? Number(ageText) : NaN;
   const maxAgeDirective = directives?.map(directive => /^\s*max-age(?=\s*(?:=|$))([\s\S]*)$/i.exec(directive)).find(Boolean);
   const maxAgeMatch = maxAgeDirective && /^=(\d+)\s*$/.exec(maxAgeDirective[1]);
   const maxAge = maxAgeMatch ? Number(maxAgeMatch[1]) : null;
-  const cacheExpiry = maxAge !== null && integer(maxAge, 0, 604800) && integer(age, 0, 604800) && date !== null && date <= now + 60_000 ? Math.min(date + maxAge * 1000, now + (maxAge - age) * 1000) : null;
+  const cacheExpiry = maxAge !== null && integer(maxAge, 0, 604800) && integer(age, 0, 604800) && date !== null && date <= receivedAt + 60_000 ? Math.min(date + maxAge * 1000, requestedAt + (maxAge - age) * 1000) : null;
+  // RFC 9111 §§4.2.1, 4.2.3: time in transit consumes the remaining lifetime, including for Expires-only responses.
+  const expiry = expires === null ? null : Math.min(expires, requestedAt + (expires - (date ?? receivedAt)) - age * 1000);
   let finalExpiry = expiry === null ? cacheExpiry : cacheExpiry === null ? expiry : Math.min(expiry, cacheExpiry);
-  if (directives === null) finalExpiry = null;
-  else if (directives.some(directive => /^\s*(?:no-cache|no-store)\s*$/i.test(directive))) finalExpiry = now;
+  if (directives === null || receivedAt < requestedAt || retrievedAt < receivedAt) finalExpiry = null;
+  else if (directives.some(directive => /^\s*(?:no-cache|no-store)\s*$/i.test(directive))) finalExpiry = receivedAt;
   else if (control !== null && (control.length > 256 || /[\x00-\x1f\x7f]/.test(control)) || !integer(age, 0, 604800) || maxAgeDirective && cacheExpiry === null) finalExpiry = null;
-  const modified = headerDate(headers.get('last-modified'), now);
+  const modified = headerDate(headers.get('last-modified'), receivedAt);
   const normalizedExpiry = finalExpiry === null ? null : new Date(finalExpiry).toISOString();
-  return { url, retrievedAt: new Date(now).toISOString(), cacheExpires: normalizedExpiry?.length === 24 ? normalizedExpiry : null, lastModified: modified === null ? null : new Date(modified).toISOString(), cacheControl: cleanControl };
-}
-function freshness(sources: ManufacturingPublicSource[], now: number): 'fresh' | 'stale' | 'unknown' {
-  return sources.some(source => source.cacheExpires !== null && Date.parse(source.cacheExpires) <= now) ? 'stale' : sources.some(source => source.cacheExpires === null) ? 'unknown' : 'fresh';
+  return { url, retrievedAt: new Date(retrievedAt).toISOString(), cacheExpires: normalizedExpiry?.length === 24 ? normalizedExpiry : null, lastModified: modified === null ? null : new Date(modified).toISOString(), cacheControl: cleanControl };
 }
 function quoteInput(input: unknown): ManufacturingQuoteInput & { maxPages: number } {
   if (!record(input) || !keys(input, ['regionId', 'typeId', 'stationId', 'quantity', 'side', 'excludeOrderIds', 'ownOrdersComplete', 'maxPages']) ||
@@ -128,6 +128,22 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
   const stationCache = new Map<string, Promise<{ system: number; sources: ManufacturingPublicSource[] }>>();
   const bookCache = new Map<string, Promise<Book>>();
   const pricesCache = new Map<string, Promise<PublicResponse>>();
+  // The wall clock dates the actual quote. A retained book or source cannot regain a lifetime already observed to have ended.
+  const lastEvaluation = new WeakMap<object, number>();
+  function evaluatedThrough(evidence: object, at: number) {
+    const latest = Math.max(lastEvaluation.get(evidence) ?? at, at);
+    lastEvaluation.set(evidence, latest);
+    return latest;
+  }
+  function freshness(sources: ManufacturingPublicSource[], at: number): 'fresh' | 'stale' | 'unknown' {
+    let unknown = sources.length === 0, stale = false;
+    for (const source of sources) {
+      const latest = evaluatedThrough(source, at);
+      if (Date.parse(source.retrievedAt) > at || source.cacheExpires === null) unknown = true;
+      else if (Date.parse(source.cacheExpires) <= latest) stale = true;
+    }
+    return stale ? 'stale' : unknown ? 'unknown' : 'fresh';
+  }
   const signalFor = (options: Options) => options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
   // Match the bounded core/MCP reader: one growing buffer and one removable
   // abort listener per pending read. Cleanup never waits on a provider cancel.
@@ -163,16 +179,22 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
   }
   async function get(path: string, signal: AbortSignal, maxBytes = 4 * 1024 * 1024): Promise<PublicResponse> {
     signal.throwIfAborted();
-    const url = ESI + path, active = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+    const requestedAt = now(), url = ESI + path, active = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
     let response: Response;
     try { response = await request(url, { method: 'GET', headers: { Accept: 'application/json', 'X-Compatibility-Date': COMPATIBILITY, 'User-Agent': 'OptiEVE/1.0 (read-only manufacturing)' }, redirect: 'manual', signal: active }); }
     catch { signal.throwIfAborted(); return fail('Public EVE data is temporarily unavailable. No retry was made.'); }
     try {
       if (active.aborted) { cancelBody(response); active.throwIfAborted(); }
-      if (response.status !== 200) { cancelBody(response); return fail(response.status === 420 || response.status === 429 ? 'EVE is rate limiting public reads. Retry later; no automatic retry was made.' : response.status === 404 ? 'The requested public EVE record was not found. Private structures are not supported as market stations here.' : 'Public EVE data is temporarily unavailable. No upstream body was retained.'); }
+      if (response.status !== 200) {
+        cancelBody(response);
+        if (response.status === 404) throw new ManufacturingMarketNotFoundError('The requested public EVE record was not found. Private structures are not supported as market stations here.');
+        return fail(response.status === 420 || response.status === 429 ? 'EVE is rate limiting public reads. Retry later; no automatic retry was made.' : 'Public EVE data is temporarily unavailable. No upstream body was retained.');
+      }
+      const receivedAt = now();
       const data = await publicBody(response, maxBytes, active); active.throwIfAborted();
       const pagesText = response.headers.get('x-pages'), pages = pagesText && /^\d+$/.test(pagesText) && integer(Number(pagesText), 1, 1_000_000) ? Number(pagesText) : null;
-      const source = sourceHeaders(url, response.headers, now()); active.throwIfAborted();
+      const source = sourceHeaders(url, response.headers, requestedAt, receivedAt, now());
+      active.throwIfAborted();
       return { data, source, pages };
     } catch (error) { signal.throwIfAborted(); if (error instanceof ManufacturingMarketError) throw error; return fail(); }
   }
@@ -216,12 +238,12 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
   async function quote(input: unknown, options: Options = {}) {
     const args = quoteInput(input), signal = signalFor(options);
     const location = await station(args.regionId, args.stationId, signal), snapshot = await book(args, signal); signal.throwIfAborted();
-    const completedAt = now(), excluded = new Set(args.excludeOrderIds); let excludedOwnedOrders = 0, expiredOrders = 0;
+    const completedAt = now(), latestBookEvaluation = evaluatedThrough(snapshot, completedAt), excluded = new Set(args.excludeOrderIds); let excludedOwnedOrders = 0, expiredOrders = 0;
     const candidates = snapshot.orders.filter(order => {
       if (order.station !== args.stationId) return false;
       if (order.system !== location.system) return fail();
       if (excluded.has(order.id)) { excludedOwnedOrders++; return false; }
-      if (order.expires <= completedAt || order.issued > completedAt) { expiredOrders++; return false; }
+      if (order.expires <= latestBookEvaluation || order.issued > completedAt) { expiredOrders++; return false; }
       return order.quantity > 0;
     }).sort((a, b) => a.price === b.price ? a.issued - b.issued || a.id - b.id : (a.price < b.price ? -1 : 1) * (args.side === 'buy_materials' ? 1 : -1));
     let remaining = args.quantity, gross = 0n, minimumSkippedOrders = 0, allocationLimitReached = false, earliestAllocatedExpiry: number | null = null;

@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData, readCorporationData } from './eve';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { BlueprintAnalytics, BlueprintAnalyticsRow, BlueprintKind } from './blueprint-analytics-types';
 
@@ -71,13 +71,8 @@ function expiry(response: Record<string, unknown>, received: number): string | n
   if (!integer(age, 0, 604800)) return null;
   const maxAgeDirective = control.map(part => /^\s*max-age(?=\s*(?:=|$))(.*)$/is.exec(part)).find(match => match !== null);
   const match = maxAgeDirective && /^=(\d+)\s*$/.exec(maxAgeDirective[1]), maxAge = match ? Number(match[1]) : null;
-  const cached = integer(maxAge, 0, 604800) && date !== null && date <= received + 60000 ? Math.min(date + maxAge * 1000, received + (maxAge - age) * 1000) : null;
-  // An explicit max-age cannot fall back to Expires when its evidence is unusable.
-  if (maxAgeDirective && cached === null) return null;
-  const until = expires === null ? cached : cached === null ? expires : Math.min(expires, cached);
-  // Optional cache metadata must stay in the browser DTO's four-digit UTC-year domain.
-  const normalized = until === null ? null : new Date(until).toISOString();
-  return normalized?.length === 24 ? normalized : null;
+  if (maxAgeDirective && !integer(maxAge, 0, 604800)) return null;
+  return analyticsCacheExpiry(expires, date, received, age, maxAge, response.cacheTiming);
 }
 async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
@@ -111,13 +106,13 @@ function coverage(selection: Selection, pagination: unknown, rows: number): Blue
       pagination.morePagesAvailable !== undefined && pagination.morePagesAvailable !== more || pagination.pageLimitReached !== undefined && pagination.pageLimitReached !== pageLimitReached) return invalid();
   return { kind: pages === null ? 'unknown' : page === 1 && pages === 1 ? 'complete_returned_response' : 'partial', page, pages, nextPage, previousPage: page > 1 ? page - 1 : null, pageLimitReached, rows };
 }
-function summarize(selection: Selection, response: unknown, completed: number): BlueprintAnalytics {
+function summarize(selection: Selection, response: unknown, now: () => number): BlueprintAnalytics {
   if (!record(response) || response.characterId !== selection.characterId || response.dataset !== 'blueprints' ||
       selection.entity === 'corporation' && (response.entity !== 'corporation' || !integer(response.corporationId, 1)) ||
       selection.entity === 'character' && (response.entity !== undefined && response.entity !== 'character' || response.corporationId != null) ||
       !Array.isArray(response.data) || response.data.length > 1000) return invalid();
   const retrievedAt = timestamp(response.retrievedAt);
-  if (!retrievedAt || Date.parse(retrievedAt) > completed + 60000) return invalid();
+  if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return invalid();
   const selectedCoverage = coverage(selection, response.pagination, response.data.length);
   const seen = new Set<number>(), material = new Map<number, number>(), time = new Map<number, number>();
   const types = new Map<number, BlueprintAnalytics['typeCounts'][number]>(), kindCounts = kinds.map(kind => ({ kind, count: 0 }));
@@ -140,22 +135,26 @@ function summarize(selection: Selection, response: unknown, completed: number): 
       units: row.quantity < 0 ? 1 : row.quantity, materialEfficiency: row.material_efficiency, timeEfficiency: row.time_efficiency, copyRuns: kind === 'copy' ? row.runs : null };
   });
   const summary = { records: blueprints.length, types: types.size, originalRecords: kindCounts[0].count, copyRecords: kindCounts[1].count, originalStackRecords: kindCounts[2].count, unknownTypeRecords };
+  const groupCounts = {
+    materialEfficiencyCounts: [...material].sort(([a], [b]) => a - b).map(([level, count]) => ({ level, count })),
+    timeEfficiencyCounts: [...time].sort(([a], [b]) => a - b).map(([level, count]) => ({ level, count })),
+    typeCounts: [...types.values()].sort((a, b) => b.records - a.records || a.typeId - b.typeId),
+  };
+  const completed = now();
   const cacheExpires = expiry(response, Date.parse(retrievedAt));
-  const freshness: BlueprintAnalytics['freshness'] = { state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= completed ? 'stale' : 'fresh', retrievedAt, cacheExpires,
+  const freshness: BlueprintAnalytics['freshness'] = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires,
     lastModified: headerTime(response.lastModified) === null ? null : new Date(headerTime(response.lastModified)!).toISOString() };
   const complete = selectedCoverage.kind === 'complete_returned_response' && freshness.state === 'fresh' && unknownTypeRecords === 0;
   const message = `Selected blueprint page ${selection.page}${selectedCoverage.pages === null ? '; provider page count unknown' : ` of ${selectedCoverage.pages}`}. Charts count returned records. Source freshness is ${freshness.state}.` +
     (unknownTypeRecords ? ` ${unknownTypeRecords} records have types absent from the pinned public catalog.` : '');
   return { ...blank(selection, completed, complete ? 'ready' : 'partial', message), corporationId: selection.entity === 'corporation' ? response.corporationId as number : null,
     coverage: selectedCoverage, freshness, summary, kindCounts, blueprints,
-    materialEfficiencyCounts: [...material].sort(([a], [b]) => a - b).map(([level, count]) => ({ level, count })),
-    timeEfficiencyCounts: [...time].sort(([a], [b]) => a - b).map(([level, count]) => ({ level, count })),
-    typeCounts: [...types.values()].sort((a, b) => b.records - a.records || a.typeId - b.typeId) };
+    ...groupCounts };
 }
 
 /** Reuse the exact bounded page validation/projection in request-local collections. */
 export function projectBlueprintAnalyticsPage(input: unknown, response: unknown, completed: number): BlueprintAnalytics {
-  return summarize(validateBlueprintAnalyticsArgs(input), response, completed);
+  return summarize(validateBlueprintAnalyticsArgs(input), response, () => completed);
 }
 
 /** One selected owned page; no follow-up reads, private identifiers, history or game writes. */
@@ -163,19 +162,25 @@ export function createBlueprintAnalyticsReader(dependencies: Dependencies) {
   return async (user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<BlueprintAnalytics> => {
     const selection = validateBlueprintAnalyticsArgs(input), now = dependencies.now ?? Date.now;
     if (typeof user !== 'string' || !user) throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const budget = 55000, deadline = now() + budget, timer = AbortSignal.timeout(budget);
+    const signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
+    const expired = (at = now()) => signal.aborted || at >= deadline;
+    const timedOut = () => blank(selection, now(), 'unavailable', 'The blueprint request was cancelled or reached its time limit. Refresh to try again.');
     signal.throwIfAborted();
     let connection: { characterId: number; scopes: string[] } | undefined;
     try { connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selection.characterId); }
-    catch { return blank(selection, now(), 'unavailable', signal.aborted ? 'The blueprint request was cancelled or reached its time limit.' : 'Connection status could not be checked. Refresh to try again.'); }
+    catch { return expired() ? timedOut() : blank(selection, now(), 'unavailable', 'Connection status could not be checked. Refresh to try again.'); }
+    if (expired()) return timedOut();
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     if (!connection.scopes.includes(scopes[selection.entity])) return blank(selection, now(), 'needs_permission', 'This character has not granted the required blueprint read permission. Review Connections; no extra access is requested automatically.');
     try {
       const read = selection.entity === 'corporation' ? dependencies.corporation : dependencies.character;
       const response = await abortable(() => read(user, { characterId: selection.characterId, dataset: 'blueprints', parameters: { page: selection.page } }, signal), signal);
-      return summarize(selection, response, now());
+      if (expired()) return timedOut();
+      const view = summarize(selection, response, now);
+      return expired() ? timedOut() : view;
     } catch (error) {
-      if (signal.aborted) return blank(selection, now(), 'unavailable', 'The blueprint request was cancelled or reached its time limit. Refresh to try again.');
+      if (expired()) return timedOut();
       if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selection, now(), 'unavailable', 'The connection changed or its authorization expired. Reload connection status before trying again.');
       if (error instanceof EveError && error.status === 403) return blank(selection, now(), 'unavailable', selection.entity === 'corporation' ? 'EVE denied this read. Check the character’s corporation blueprint permission and Director role.' : 'EVE denied this read. Check the character’s blueprint read permission.');
       if (error instanceof EveError && error.status === 429) return blank(selection, now(), 'unavailable', 'EVE is rate limiting requests. Wait before refreshing; no automatic retry was made.');
@@ -183,4 +188,8 @@ export function createBlueprintAnalyticsReader(dependencies: Dependencies) {
     }
   };
 }
-export const readBlueprintAnalytics = createBlueprintAnalyticsReader({ connections: listConnections, character: readCharacterData, corporation: readCorporationData });
+export const readBlueprintAnalytics = createBlueprintAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+  corporation: (user, args, signal) => readCorporationData(user, args, signal, { includeCacheTiming: true }),
+});

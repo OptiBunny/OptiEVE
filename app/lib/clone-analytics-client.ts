@@ -42,7 +42,7 @@ export function cloneAnalyticsResponse(value: unknown, args: CloneAnalyticsReque
     if (part.data === null) {
       if (['ready', 'partial'].includes(part.status) || part.retrievedAt !== null || part.cacheExpires !== null || part.freshness !== 'unknown') throw invalid();
     } else if (part.retrievedAt === null || Date.parse(part.retrievedAt) > generated + 60000 ||
-        part.freshness !== (part.cacheExpires === null ? 'unknown' : Date.parse(part.cacheExpires) <= generated ? 'stale' : 'fresh') ||
+        part.freshness !== (Date.parse(part.retrievedAt) > generated || part.cacheExpires === null ? 'unknown' : Date.parse(part.cacheExpires) <= generated ? 'stale' : 'fresh') ||
         part.status !== (part.freshness === 'fresh' ? 'ready' : 'partial')) throw invalid();
   }
   const expectedStatus = sections.every(part => part.status === 'ready') ? 'ready' : sections.some(part => part.data !== null) ? 'partial'

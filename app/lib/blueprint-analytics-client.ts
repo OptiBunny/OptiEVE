@@ -40,7 +40,7 @@ export function blueprintAnalyticsResponse(value: unknown, input: BlueprintAnaly
   if (corporation && result.corporationId === null || result.summary === null || coverage.kind !== coverageKind || coverage.pages !== null && coverage.pages < page ||
       coverage.nextPage !== (more && page < 500 ? page + 1 : null) || coverage.pageLimitReached !== (page === 500 && more !== false) ||
       freshness.retrievedAt === null || Date.parse(freshness.retrievedAt) > Date.parse(result.generatedAt) + 60000 ||
-      freshness.state !== (freshness.cacheExpires === null ? 'unknown' : Date.parse(freshness.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh')) throw invalid();
+      freshness.state !== (Date.parse(freshness.retrievedAt) > Date.parse(result.generatedAt) || freshness.cacheExpires === null ? 'unknown' : Date.parse(freshness.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh')) throw invalid();
   const summary = result.summary, blueprints = result.blueprints;
   if (blueprints.length !== coverage.rows || summary.records !== blueprints.length ||
       summary.originalRecords !== blueprints.filter(row => row.kind === 'original').length || summary.copyRecords !== blueprints.filter(row => row.kind === 'copy').length ||

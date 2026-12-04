@@ -37,7 +37,7 @@ function selection(value: unknown): ContactsAnalyticsArgs {
   return { characterId: input.characterId, page: Object.hasOwn(input, 'page') ? input.page : 1, includeLabels: Object.hasOwn(input, 'includeLabels') ? input.includeLabels : false };
 }
 function validFreshness(value: ContactsFreshness, accepted: boolean, now: number) {
-  return accepted ? value.retrievedAt !== null && Date.parse(value.retrievedAt) <= now + 60000 && value.state === (value.cacheExpires === null ? 'unknown' : Date.parse(value.cacheExpires) <= now ? 'stale' : 'fresh') : value.state === 'unknown' && value.retrievedAt === null && value.cacheExpires === null && value.lastModified === null;
+  return accepted ? value.retrievedAt !== null && Date.parse(value.retrievedAt) <= now + 60000 && value.state === (Date.parse(value.retrievedAt) > now || value.cacheExpires === null ? 'unknown' : Date.parse(value.cacheExpires) <= now ? 'stale' : 'fresh') : value.state === 'unknown' && value.retrievedAt === null && value.cacheExpires === null && value.lastModified === null;
 }
 export function contactsAnalyticsResponse(value: unknown, input: ContactsAnalyticsArgs): ContactsAnalytics {
   const selected = selection(input), parsed = schema.safeParse(value); if (!parsed.success) throw invalid();

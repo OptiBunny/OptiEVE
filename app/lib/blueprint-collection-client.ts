@@ -56,7 +56,7 @@ export function blueprintCollectionResponse(value: unknown, input: BlueprintColl
   }
   if (result.corporationId === null || result.summary === null || coverage.pagesRead === 0 || coverage.kind === 'unavailable' ||
       freshness.retrievedAt === null || Date.parse(freshness.retrievedAt) > Date.parse(result.generatedAt) + 60000 ||
-      freshness.state !== (freshness.cacheExpires === null ? 'unknown' : Date.parse(freshness.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh') ||
+      freshness.state !== (Date.parse(freshness.retrievedAt) > Date.parse(result.generatedAt) || freshness.cacheExpires === null ? 'unknown' : Date.parse(freshness.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh') ||
       coverage.duplicateRecords > 0 && coverage.consistency !== 'inconsistent' || (coverage.consistency === 'consistent') !== (freshness.lastModified !== null)) throw invalid();
   const allPages = coverage.pagesExpected !== null && coverage.pagesRead === coverage.pagesExpected && coverage.stopReason === 'complete';
   const coverageKind = coverage.consistency === 'inconsistent' ? 'partial' : coverage.consistency === 'unknown' || coverage.pagesExpected === null ? 'unknown' : allPages ? 'all_reported_pages' : 'partial';

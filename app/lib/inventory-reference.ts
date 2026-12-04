@@ -1,7 +1,7 @@
 import { EveError, listConnections, readEve } from './eve';
 import { createInventoryAnalyticsReader } from './inventory-analytics';
 import { readManufacturingReferencePrices } from './manufacturing-market';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { walletActivityDecimal, walletActivityFormat, walletActivityBucket, accumulateWalletActivity, walletActivityProject } from './wallet-analytics';
 import type { InventoryAnalytics } from './inventory-analytics-types';
 import type { InventoryReferenceAnalytics, InventoryReferenceState } from './inventory-reference-types';
@@ -52,6 +52,10 @@ function excluded(type: InventoryAnalytics['types'][number]): InventoryReference
   if (type.categoryId === null || type.blueprintCopyUnknownRecords > 0) return 'excluded_unknown_type';
   return null;
 }
+function priceFreshness(retrievedAt: string | null, cacheExpires: string | null, at: number) {
+  if (retrievedAt === null || Date.parse(retrievedAt) > at || cacheExpires === null) return 'unknown';
+  return Date.parse(cacheExpires) <= at ? 'stale' : 'fresh';
+}
 function priceProjection(response: unknown, wanted: number[], completed: number) {
   if (!record(response) || !integer(response.returnedTypes, 0, 100000) || !Array.isArray(response.prices) || response.prices.length !== wanted.length || !record(response.source) || response.source.url !== sourceUrl) return invalid();
   const retrievedAt = timestamp(response.source.retrievedAt), cacheExpires = response.source.cacheExpires === null ? null : timestamp(response.source.cacheExpires), lastModified = response.source.lastModified === null ? null : timestamp(response.source.lastModified);
@@ -63,12 +67,12 @@ function priceProjection(response: unknown, wanted: number[], completed: number)
   }
   if ([...prices.values()].filter(value => value !== null).length > response.returnedTypes) return invalid();
   const metadata: InventoryReferenceAnalytics['prices'] = { status: 'available', message: 'One public ESI average-price response; only returned inventory types are joined locally.', sourceUrl, returnedTypes: response.returnedTypes,
-    freshness: { state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= completed ? 'stale' : 'fresh', retrievedAt, cacheExpires, lastModified } };
+    freshness: { state: priceFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires, lastModified } };
   return { prices, metadata };
 }
 function reassessInventory(value: InventoryAnalytics, completed: number): InventoryAnalytics {
   if (!['ready', 'partial'].includes(value.status)) return { ...value, generatedAt: new Date(completed).toISOString() };
-  const state = value.freshness.cacheExpires === null ? 'unknown' : Date.parse(value.freshness.cacheExpires) <= completed ? 'stale' : 'fresh';
+  const state = analyticsCacheFreshness(value.freshness.retrievedAt, value.freshness.cacheExpires, completed);
   const complete = value.coverage.kind === 'complete_returned_list' && state === 'fresh' && value.summary?.unmappedTypeRecords === 0;
   return { ...value, generatedAt: new Date(completed).toISOString(), freshness: { ...value.freshness, state }, status: complete ? 'ready' : 'partial',
     message: `Selected inventory page ${value.coverage.page}${value.coverage.pages === null ? '; provider page count is unknown' : ` of ${value.coverage.pages}`}. Counts cover this page only. Inventory source freshness is ${state}.` };
@@ -113,31 +117,46 @@ export function createInventoryReferenceReader(dependencies: Dependencies) {
   return async (user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<InventoryReferenceAnalytics> => {
     const selection = validateInventoryReferenceArgs(input), now = dependencies.now ?? Date.now;
     if (typeof user !== 'string' || !user) throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
-    signal.throwIfAborted();
+    const budget = 55000, deadline = now() + budget;
+    const timer = AbortSignal.timeout(budget), signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
+    function checkBudget(at = now()) {
+      signal.throwIfAborted();
+      if (at >= deadline) throw new EveError('The inventory reference request reached its time limit.', 504);
+    }
+    checkBudget();
     const observed = await abortable(() => dependencies.inventory(user, selection, { signal }), signal);
+    checkBudget();
     if (observed.characterId !== selection.characterId || observed.entity !== selection.entity || observed.coverage.page !== selection.page || observed.types.length > 1000 || observed.coverage.records > 1000) return invalid();
     const wanted = observed.summary === null ? [] : observed.types.filter(type => excluded(type) === null).map(type => type.typeId).sort((left, right) => left - right);
     let response: unknown, receivedPrices = false, prices = priceStatus('not_requested', observed.summary === null ? 'No accepted inventory was available for a price join.' : 'This page has no eligible types; no public price read was needed.');
     if (wanted.length) {
+      checkBudget();
       try { response = await abortable(() => dependencies.prices({ typeIds: wanted }, { signal }), signal); receivedPrices = true; }
-      catch { signal.throwIfAborted(); prices = priceStatus('unavailable', 'Public average prices could not be read. Inventory evidence is preserved; no monetary values are assumed.'); }
+      catch { checkBudget(); prices = priceStatus('unavailable', 'Public average prices could not be read. Inventory evidence is preserved; no monetary values are assumed.'); }
     }
-    const completed = now(), inventory = reassessInventory(observed, completed);
+    const completed = now();
+    checkBudget(completed);
+    const inventory = reassessInventory(observed, completed);
     let amounts = new Map<number, ReturnType<typeof walletActivityDecimal> | null>();
     if (receivedPrices) {
       try { const projected = priceProjection(response, wanted, completed); amounts = projected.prices; prices = projected.metadata; }
       catch { prices = priceStatus('error', 'Public price data could not be validated safely. Inventory evidence is preserved; no monetary values are assumed.'); }
     }
+    checkBudget();
     const result = assemble(inventory, prices, amounts, completed);
     // Reassess both independent observations after the exact aggregation work.
-    const finished = now(); result.generatedAt = new Date(finished).toISOString(); result.inventory = reassessInventory(observed, finished);
-    if (result.prices.status === 'available') result.prices.freshness.state = result.prices.freshness.cacheExpires === null ? 'unknown' : Date.parse(result.prices.freshness.cacheExpires) <= finished ? 'stale' : 'fresh';
+    const finished = now();
+    checkBudget(finished);
+    result.generatedAt = new Date(finished).toISOString(); result.inventory = reassessInventory(observed, finished);
+    if (result.prices.status === 'available') {
+      const source = result.prices.freshness;
+      source.state = priceFreshness(source.retrievedAt, source.cacheExpires, finished);
+    }
     result.status = result.inventory.summary === null ? result.inventory.status : result.inventory.status === 'ready' && (result.inventory.types.length === 0 || result.prices.status === 'available' && result.prices.freshness.state === 'fresh' && result.summary?.pricedTypes === result.inventory.types.length) ? 'ready' : 'partial';
-    signal.throwIfAborted();
     if (new TextEncoder().encode(JSON.stringify(result)).byteLength > 4 * 1024 * 1024) return invalid();
+    checkBudget();
     return result;
   };
 }
-const boundedInventory = createInventoryAnalyticsReader({ connections: listConnections, assets: (user, args, signal) => readEve(user, args, signal, { maxResponseBytes: 2 * 1024 * 1024 }) });
+const boundedInventory = createInventoryAnalyticsReader({ connections: listConnections, assets: (user, args, signal) => readEve(user, args, signal, { maxResponseBytes: 2 * 1024 * 1024, includeCacheTiming: true }) });
 export const readInventoryReference = createInventoryReferenceReader({ inventory: boundedInventory, prices: readManufacturingReferencePrices });

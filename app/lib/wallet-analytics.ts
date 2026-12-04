@@ -1,5 +1,5 @@
 import { EveError, listConnections, readEve, type ReadArgs } from './eve';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
 import type { WalletActivityBucket, WalletActivityCategoryId, WalletActivityTotals, WalletAnalytics, WalletAnalyticsArgs } from './wallet-analytics-types';
 
 type Dependencies = {
@@ -88,13 +88,8 @@ function expiry(result: Record<string, unknown>, received: number): string | nul
   if (!integer(age, 0, 604800)) return null;
   const maxAgeDirective = directives.find(value => /^\s*max-age(?=\s*(?:=|$))/i.test(value));
   const match = maxAgeDirective && /^\s*max-age=(\d+)\s*$/i.exec(maxAgeDirective), maxAge = match ? Number(match[1]) : null;
-  const cached = integer(maxAge, 0, 604800) && integer(age, 0, 604800) && date !== null && date <= received + 60000 ? Math.min(date + maxAge * 1000, received + (maxAge - age) * 1000) : null;
-  // An explicit max-age cannot fall back to Expires when its evidence is unusable.
-  if (maxAgeDirective && cached === null) return null;
-  const until = expires === null ? cached : cached === null ? expires : Math.min(expires, cached);
-  // Optional cache metadata must stay in the browser DTO's four-digit UTC-year domain.
-  const normalized = until === null ? null : new Date(until).toISOString();
-  return normalized?.length === 24 ? normalized : null;
+  if (maxAgeDirective && !integer(maxAge, 0, 604800)) return null;
+  return analyticsCacheExpiry(expires, date, received, age, maxAge, result.cacheTiming);
 }
 async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
@@ -148,14 +143,14 @@ function blank(selected: Selection, at: number, status: WalletAnalytics['status'
   };
 }
 
-function summarize(selected: Selection, result: unknown, completed: number): WalletAnalytics {
+function summarize(selected: Selection, result: unknown, now: () => number): WalletAnalytics {
   if (!record(result) || result.characterId !== selected.characterId || result.entity !== selected.entity || result.dataset !== 'wallet_journal' || result.page !== selected.page ||
       selected.entity === 'corporation' && (!integer(result.corporationId) || result.division !== selected.division) ||
       selected.entity === 'character' && (result.corporationId != null || result.division != null) ||
       result.pages !== null && !integer(result.pages) || typeof result.pages === 'number' && result.pages < selected.page ||
       !Array.isArray(result.data) || result.data.length > 2500) return badData();
   const retrievedAt = iso(result.retrievedAt);
-  if (!retrievedAt || Date.parse(retrievedAt) > completed + 60000) return badData();
+  if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return badData();
   const pages = result.pages as number | null, more = pages === null ? null : selected.page < pages;
   const nextPage = more === true && selected.page < 500 ? selected.page + 1 : null;
   if (result.nextPage !== nextPage || result.pageLimit !== undefined && result.pageLimit !== 500 || result.morePagesAvailable !== undefined && result.morePagesAvailable !== more ||
@@ -179,9 +174,19 @@ function summarize(selected: Selection, result: unknown, completed: number): Wal
     accumulate(total, amount); accumulate(daily.get(day)!, amount); accumulate(categories.get(group)!, amount);
     accumulate(intersections.get(group)!, amount);
   }
+  const series = {
+    daily: [...daily].sort(([left], [right]) => left.localeCompare(right)).map(([date, value]) => ({ date, ...project(value) })),
+    categories: [...categories].map(([id, value]) => ({ id, label: categoryLabels[id], ...project(value) })),
+    categoryDaily: [...categoryDaily].sort(([left], [right]) => left.localeCompare(right)).flatMap(([date, groups]) =>
+      (Object.keys(categoryLabels) as WalletActivityCategoryId[]).flatMap(categoryId => {
+        const value = groups.get(categoryId);
+        return value ? [{ date, categoryId, ...project(value) }] : [];
+      })),
+  };
+  const completed = now();
   const summary = project(total), cacheExpires = expiry(result, Date.parse(retrievedAt));
   const freshness: WalletAnalytics['freshness'] = {
-    state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= completed ? 'stale' : 'fresh', retrievedAt, cacheExpires,
+    state: analyticsCacheFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires,
     lastModified: headerTime(result.lastModified) === null ? null : new Date(headerTime(result.lastModified)!).toISOString(),
   };
   const kind = pages === null ? 'unknown' : selected.page === 1 && pages === 1 ? 'complete_returned_window' : 'partial';
@@ -196,13 +201,7 @@ function summarize(selected: Selection, result: unknown, completed: number): Wal
     ...resultView, corporationId: selected.entity === 'corporation' ? result.corporationId as number : null,
     coverage: { kind, page: selected.page, pages, nextPage, previousPage: selected.page > 1 ? selected.page - 1 : null, pageLimitReached: selected.page === 500 && more !== false, entries: summary.entries, amountEntries: summary.amountEntries, missingAmountEntries: summary.missingAmountEntries, earliest, latest },
     freshness, totals: summary.totals,
-    daily: [...daily].sort(([left], [right]) => left.localeCompare(right)).map(([date, value]) => ({ date, ...project(value) })),
-    categories: [...categories].map(([id, value]) => ({ id, label: categoryLabels[id], ...project(value) })),
-    categoryDaily: [...categoryDaily].sort(([left], [right]) => left.localeCompare(right)).flatMap(([date, groups]) =>
-      (Object.keys(categoryLabels) as WalletActivityCategoryId[]).flatMap(categoryId => {
-        const value = groups.get(categoryId);
-        return value ? [{ date, categoryId, ...project(value) }] : [];
-      })),
+    ...series,
   };
 }
 
@@ -211,18 +210,24 @@ export function createWalletAnalyticsReader(dependencies: Dependencies) {
   return async (user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<WalletAnalytics> => {
     const selected = validateWalletAnalyticsArgs(input), now = dependencies.now ?? Date.now;
     if (!user || typeof user !== 'string') throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const budget = 55000, deadline = now() + budget, timer = AbortSignal.timeout(budget);
+    const signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
+    const expired = (at = now()) => signal.aborted || at >= deadline;
+    const timedOut = () => blank(selected, now(), 'unavailable', 'The wallet request was cancelled or reached its time limit. Refresh to try again.');
     signal.throwIfAborted();
     let connection: { characterId: number; scopes: string[] } | undefined;
     try { connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId); }
-    catch { return blank(selected, now(), 'unavailable', signal.aborted ? 'The wallet request was cancelled or reached its time limit.' : 'Connection status could not be checked. Refresh to try again.'); }
+    catch { return expired() ? timedOut() : blank(selected, now(), 'unavailable', 'Connection status could not be checked. Refresh to try again.'); }
+    if (expired()) return timedOut();
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     if (!connection.scopes.includes(scopes[selected.entity])) return blank(selected, now(), 'needs_permission', 'The selected character has not granted the required wallet read permission. Review Connections; permissions are never added automatically.');
     try {
       const result = await abortable(() => dependencies.journal(user, { ...selected, dataset: 'wallet_journal' }, signal), signal);
-      return summarize(selected, result, now());
+      if (expired()) return timedOut();
+      const view = summarize(selected, result, now);
+      return expired() ? timedOut() : view;
     } catch (error) {
-      if (signal.aborted) return blank(selected, now(), 'unavailable', 'The wallet request was cancelled or reached its time limit. Refresh to try again.');
+      if (expired()) return timedOut();
       if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selected, now(), 'unavailable', 'The connection changed or its authorization expired. Reload connection status before trying again.');
       if (error instanceof EveError && error.status === 403) return blank(selected, now(), 'unavailable', selected.entity === 'corporation' ? 'EVE denied this read. Check the character’s granted permission and corporation wallet roles.' : 'EVE denied this wallet read. Check the character’s granted permission.');
       if (error instanceof EveError && error.status === 429) return blank(selected, now(), 'unavailable', 'EVE is rate limiting requests. Wait before refreshing the selected page.');
@@ -230,7 +235,10 @@ export function createWalletAnalyticsReader(dependencies: Dependencies) {
     }
   };
 }
-export const readWalletAnalytics = createWalletAnalyticsReader({ connections: listConnections, journal: readEve });
+export const readWalletAnalytics = createWalletAnalyticsReader({
+  connections: listConnections,
+  journal: (user, args, signal) => readEve(user, args, signal, { includeCacheTiming: true }),
+});
 
 // Shared cash-flow semantics for the optional private history service. The
 // existing on-demand reader continues to hold no persistent journal data.

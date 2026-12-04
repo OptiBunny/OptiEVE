@@ -56,14 +56,14 @@ export function createManufacturingWorkspace(overrides: Partial<Dependencies> = 
         case 'catalog': {
           only(raw, ['operation']);
           const value = await manufacturingAbortable(() => deps.catalog({ signal }), signal);
-          return { operation: 'catalog', generatedAt: at(), status: value.status as 'current' | 'update_required' | 'unverified', pinnedBuild: value.pinned.buildNumber, latestBuild: value.latest?.buildNumber ?? null, message: value.message };
+          return { operation: 'catalog', generatedAt: value.checkedAt, status: value.status as 'current' | 'update_required' | 'unverified', pinnedBuild: value.pinned.buildNumber, latestBuild: value.latest?.buildNumber ?? null, message: value.message };
         }
         case 'blueprints': {
           only(raw, ['operation', 'characterId', 'resourceEntity', 'page']);
           if (!integer(raw.characterId) || !integer(raw.page, 1, 500) || !['character', 'corporation'].includes(raw.resourceEntity as string)) return invalid();
           const characterId = raw.characterId, entity = raw.resourceEntity as 'character' | 'corporation', page = raw.page;
           if (!(await manufacturingAbortable(() => deps.connections(user), signal)).some(c => c.characterId === characterId)) throw new EveError('Choose an owned connected manufacturing character.', 404);
-          const value: unknown = await manufacturingAbortable<unknown>(() => deps[entity](user, { characterId, dataset: 'blueprints', parameters: { page } }, signal), signal);
+          const value: unknown = await manufacturingAbortable<unknown>(() => deps[entity](user, { characterId, dataset: 'blueprints', parameters: { page } }, signal, { includeCacheTiming: true }), signal);
           if (!record(value) || value.characterId !== characterId || value.dataset !== 'blueprints' || value.entity !== undefined && value.entity !== entity || entity === 'corporation' && !integer(value.corporationId) || !Array.isArray(value.data) || value.data.length > 10000 || !record(value.pagination) || value.pagination.kind !== 'page' || value.pagination.page !== page || !integer(value.pagination.pages, page, 500)) throw new EveError('Blueprint data failed ownership or page checks.', 502);
           const seen = new Set<number>();
           const items = value.data.map((row: unknown) => {
@@ -71,9 +71,10 @@ export function createManufacturingWorkspace(overrides: Partial<Dependencies> = 
             seen.add(row.item_id);
             return { itemId: row.item_id, typeId: row.type_id, name: findPublishedManufacturingItem(row.type_id)?.name ?? `Blueprint type ${row.type_id}`, kind: row.quantity === -2 ? 'copy' as const : 'original' as const, materialEfficiency: row.material_efficiency, remainingRuns: row.quantity === -2 ? row.runs : null };
           });
-          const received = manufacturingExpiryTime(value.retrievedAt), expires = manufacturingPrivateExpiry(value, Math.min(deps.now(), received ?? deps.now())), expiry = manufacturingExpiryTime(expires);
-          const fresh = expiry !== null && expiry > deps.now() && received !== null && received <= deps.now() + 60000;
-          return { operation: 'blueprints', generatedAt: at(), characterId, resourceEntity: entity, page, pages: value.pagination.pages, coverage: fresh ? value.pagination.pages === 1 ? 'complete' : 'partial' : 'unknown', cacheExpires: expiry === null ? null : new Date(expiry).toISOString(), items };
+          const completedAt = deps.now(), received = manufacturingExpiryTime(value.retrievedAt);
+          const expiry = received === null ? null : manufacturingExpiryTime(manufacturingPrivateExpiry(value, received));
+          const fresh = expiry !== null && expiry > completedAt && received !== null && received <= completedAt;
+          return { operation: 'blueprints', generatedAt: new Date(completedAt).toISOString(), characterId, resourceEntity: entity, page, pages: value.pagination.pages, coverage: fresh ? value.pagination.pages === 1 ? 'complete' : 'partial' : 'unknown', cacheExpires: expiry === null ? null : new Date(expiry).toISOString(), items };
         }
         case 'assess': {
           only(raw, ['operation', 'input']);
@@ -95,7 +96,6 @@ export function createManufacturingWorkspace(overrides: Partial<Dependencies> = 
             const card = manufacturingCard(row.key, input.jobs.find(job => job.key === row.key)!, row.assessment);
             const copy = row.copyRuns;
             card.reasons.unshift(copy.status === 'not-applicable' ? 'Verified original blueprint: sequential reuse is assumed; concurrent job slots are not established.' : `Blueprint copy allocation: ${copy.status}; requested ${copy.requested} runs, allocated ${copy.allocated ?? 'unknown'}, verified available ${copy.available ?? 'unknown'}.`);
-            if (copy.overcommitted === true) card.readiness = 'blocked';
             return card;
           });
           return { operation: 'plan', generatedAt: value.generatedAt, context: structuredClone(input.context), jobs, shoppingList: value.shoppingList, outputs: value.outputs, totals: value.totals, readiness: value.readiness, conditions: [...value.conditions, ...value.limitations] };

@@ -23,7 +23,7 @@ export function projectOpenOrdersReport(value: OrderAnalytics) {
   const report = {
     characterId: value.characterId, entity: value.entity, corporationId: value.corporationId,
     generatedAt: value.generatedAt, status: value.status, message: value.message, scope: value.scope,
-    coverage: { kind: coverage.kind, page: coverage.page, pages: coverage.pages, nextPage: coverage.nextPage, previousPage: coverage.previousPage, pageLimitReached: coverage.pageLimitReached, rows: coverage.rows },
+    coverage: { kind: coverage.kind, page: coverage.page, pages: coverage.pages, nextPage: coverage.nextPage, previousPage: coverage.previousPage, pageLimitReached: coverage.pageLimitReached, rows: summary === null ? null : coverage.rows },
     freshness: { state: freshness.state, retrievedAt: freshness.retrievedAt, cacheExpires: freshness.cacheExpires, lastModified: freshness.lastModified },
     summary: summary === null ? null : { orders: summary.orders, types: summary.types, buy: summary.buy, sell: summary.sell,
       excludedCorporationOrders: summary.excludedCorporationOrders, pastReportedExpiry: summary.pastReportedExpiry, dueWithin24h: summary.dueWithin24h, unmappedTypes: summary.unmappedTypes },

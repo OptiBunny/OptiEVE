@@ -40,7 +40,7 @@ function selection(value: unknown): PersonalFreelanceArgs {
 }
 const emptyFreshness = (value: FreelanceFreshness) => value.state === 'unknown' && value.retrievedAt === null && value.cacheExpires === null && value.lastModified === null;
 function validFreshness(value: FreelanceFreshness, now: number): boolean {
-  return value.retrievedAt !== null && Date.parse(value.retrievedAt) <= now + 60000 && value.state === (value.cacheExpires === null ? 'unknown' : Date.parse(value.cacheExpires) <= now ? 'stale' : 'fresh');
+  return value.retrievedAt !== null && Date.parse(value.retrievedAt) <= now + 60000 && value.state === (Date.parse(value.retrievedAt) > now || value.cacheExpires === null ? 'unknown' : Date.parse(value.cacheExpires) <= now ? 'stale' : 'fresh');
 }
 export function personalFreelanceResponse(value: unknown, input: PersonalFreelanceArgs): PersonalFreelance {
   const selected = selection(input), parsed = schema.safeParse(value); if (!parsed.success) throw invalid();

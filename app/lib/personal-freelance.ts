@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData } from './eve';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { walletActivityDecimal, walletActivityFormat, walletActivityExpiry } from './wallet-analytics';
 import type { PersonalFreelance, PersonalFreelanceJob, FreelanceJobState, FreelanceParticipationState, FreelanceFreshness } from './personal-freelance-types';
 
@@ -67,7 +67,7 @@ function envelope(value: unknown, selected: Selection, dataset: 'freelance_jobs'
       ['page', 'pages', 'nextPage', 'nextFromId', 'nextBeforeId', 'nextFromEvent', 'after', 'before', 'pageLimit', 'morePagesAvailable', 'pageLimitReached'].some(key => pagination[key] != null)) return invalid();
   const retrievedAt = timestamp(value.retrievedAt); if (!retrievedAt || Date.parse(retrievedAt) > at + 60000) return invalid();
   const cacheExpires = walletActivityExpiry(value, Date.parse(retrievedAt));
-  const freshness: FreelanceFreshness = { state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= at ? 'stale' : 'fresh', retrievedAt, cacheExpires, lastModified: headerDate(value.lastModified) };
+  const freshness: FreelanceFreshness = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, at), retrievedAt, cacheExpires, lastModified: headerDate(value.lastModified) };
   return { data: value.data, freshness };
 }
 function nameOf(value: unknown): Pick<PersonalFreelanceJob, 'name' | 'nameState' | 'nameTruncated'> {
@@ -106,7 +106,7 @@ function participationOf(value: unknown): NonNullable<PersonalFreelance['partici
 }
 function finish(value: PersonalFreelance, at: number): PersonalFreelance {
   value.generatedAt = new Date(at).toISOString();
-  for (const freshness of [value.listFreshness, value.participation.freshness]) freshness.state = freshness.cacheExpires === null ? 'unknown' : Date.parse(freshness.cacheExpires) <= at ? 'stale' : 'fresh';
+  for (const freshness of [value.listFreshness, value.participation.freshness]) freshness.state = analyticsCacheFreshness(freshness.retrievedAt, freshness.cacheExpires, at);
   if (value.summary) value.status = value.listFreshness.state === 'fresh' && value.summary.redactedNames === 0 && value.summary.truncatedNames === 0 &&
     (value.participation.status === 'not_requested' || value.participation.status === 'ready' && value.participation.freshness.state === 'fresh') ? 'ready' : 'partial';
   bounded(value); return value;
@@ -161,4 +161,7 @@ export function createPersonalFreelanceReader(dependencies: Dependencies) {
     }
   };
 }
-export const readPersonalFreelance = createPersonalFreelanceReader({ connections: listConnections, character: readCharacterData });
+export const readPersonalFreelance = createPersonalFreelanceReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

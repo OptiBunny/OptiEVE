@@ -1,4 +1,5 @@
 import { EveError, listConnections, readCorporationData } from './eve';
+import { analyticsCacheFreshness } from './overview-summary';
 import { projectBlueprintAnalyticsPage } from './blueprint-analytics';
 import type { BlueprintAnalytics, BlueprintAnalyticsRow } from './blueprint-analytics-types';
 import type { BlueprintCollection, BlueprintCollectionArgs, BlueprintCollectionProgress, BlueprintCollectionStopReason } from './blueprint-collection-types';
@@ -69,6 +70,35 @@ const stopMessages: Record<BlueprintCollectionStopReason, string> = {
   corporation_changed: 'Corporation membership changed between pages; the new page was excluded.', conflicting_duplicate: 'A duplicate item had conflicting fields; its entire page was excluded.',
   cancelled: 'The collection was cancelled.', deadline: 'The collection reached its shared time limit.',
 };
+
+export function collectedPageFreshness(pages: BlueprintAnalytics['freshness'][], completed: number, consistency: BlueprintCollection['coverage']['consistency']): BlueprintCollection['freshness'] {
+  let latestReceipt: number | null = null, earliestExpiry: number | null = null, missingExpiry = false;
+  for (const page of pages) {
+    if (page.retrievedAt !== null) {
+      const received = Date.parse(page.retrievedAt);
+      if (latestReceipt === null || received > latestReceipt) latestReceipt = received;
+    }
+    if (page.cacheExpires === null) missingExpiry = true;
+    else {
+      const expires = Date.parse(page.cacheExpires);
+      if (earliestExpiry === null || expires < earliestExpiry) earliestExpiry = expires;
+    }
+  }
+  const retrievedAt = latestReceipt === null ? null : new Date(latestReceipt).toISOString();
+  // One expired page establishes staleness even when another page has no expiry.
+  const cacheExpires = earliestExpiry === null || missingExpiry && earliestExpiry > completed ? null : new Date(earliestExpiry).toISOString();
+  return { state: analyticsCacheFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires,
+    lastModified: consistency === 'consistent' ? pages[0]?.lastModified ?? null : null };
+}
+
+export function assessCollectedBlueprints(coverage: BlueprintCollection['coverage'], freshness: BlueprintCollection['freshness'], unknownTypeRecords: number): Pick<BlueprintCollection, 'status' | 'message'> {
+  const { kind, stopReason, pagesRead, uniqueRecords, consistency, duplicateRecords, providerCeilingPossible } = coverage;
+  const ready = kind === 'all_reported_pages' && freshness.state === 'fresh' && unknownTypeRecords === 0 && !providerCeilingPossible;
+  return { status: ready ? 'ready' : 'partial',
+    message: `${stopMessages[stopReason]} ${pagesRead} accepted pages, ${uniqueRecords} unique returned records. Snapshot consistency is ${consistency}; source freshness is ${freshness.state}.` +
+      (duplicateRecords ? ` ${duplicateRecords} repeated records were counted once; missing records cannot be ruled out.` : '') +
+      (providerCeilingPossible ? ' The known historical provider ceiling may hide additional owned blueprints.' : '') };
+}
 
 /** Collect raw identities in request memory, then return only deduplicated sanitized projections. */
 export function createBlueprintCollectionReader(dependencies: Dependencies) {
@@ -169,20 +199,11 @@ export function createBlueprintCollectionReader(dependencies: Dependencies) {
     const consistency = inconsistent ? 'inconsistent' : missingSnapshot ? 'unknown' : 'consistent';
     const allPages = stopReason === 'complete' && pagesExpected !== null && accepted.length === pagesExpected;
     const kind: BlueprintCollection['coverage']['kind'] = inconsistent ? 'partial' : missingSnapshot || pagesExpected === null ? 'unknown' : allPages ? 'all_reported_pages' : 'partial';
-    const expiryTimes = accepted.map(value => value.freshness.cacheExpires === null ? null : Date.parse(value.freshness.cacheExpires));
-    const knownTimes = expiryTimes.filter((value): value is number => value !== null), earliest = knownTimes.length ? Math.min(...knownTimes) : null;
-    const stale = earliest !== null && earliest <= completed;
-    const cacheExpires = earliest === null || !stale && expiryTimes.some(value => value === null) ? null : new Date(earliest).toISOString();
-    const freshness: BlueprintCollection['freshness'] = {
-      state: stale ? 'stale' : cacheExpires === null ? 'unknown' : 'fresh',
-      retrievedAt: accepted[0].freshness.retrievedAt, cacheExpires, lastModified: consistency === 'consistent' ? snapshot : null,
-    };
-    const providerCeilingPossible = rowsReceived >= 25000;
-    const ready = kind === 'all_reported_pages' && freshness.state === 'fresh' && unknownTypeRecords === 0 && !providerCeilingPossible;
+    const coverage: BlueprintCollection['coverage'] = { ...progress(accepted.length, pagesExpected, rowsReceived, blueprints.length, duplicateRecords), kind, completedPages: accepted.map((_value, index) => index + 1), consistency, stopReason, failedPage, providerCeilingPossible: rowsReceived >= 25000 };
+    const freshness = collectedPageFreshness(accepted.map(page => page.freshness), completed, consistency);
+    const { status, message } = assessCollectedBlueprints(coverage, freshness, unknownTypeRecords);
     return {
-      ...blank(args, completed, ready ? 'ready' : 'partial', `${stopMessages[stopReason]} ${accepted.length} accepted pages, ${blueprints.length} unique returned records. Snapshot consistency is ${consistency}; source freshness is ${freshness.state}.` + (duplicateRecords ? ` ${duplicateRecords} repeated records were counted once; missing records cannot be ruled out.` : '') + (providerCeilingPossible ? ' The known historical provider ceiling may hide additional owned blueprints.' : '')),
-      corporationId,
-      coverage: { ...progress(accepted.length, pagesExpected, rowsReceived, blueprints.length, duplicateRecords), kind, completedPages: accepted.map((_value, index) => index + 1), consistency, stopReason, failedPage, providerCeilingPossible },
+      ...blank(args, completed, status, message), corporationId, coverage,
       freshness, summary: { records: blueprints.length, types: types.size, originalRecords: kindCounts[0].count, copyRecords: kindCounts[1].count, originalStackRecords: kindCounts[2].count, unknownTypeRecords },
       kindCounts, blueprints, typeCounts, materialEfficiencyCounts, timeEfficiencyCounts,
     };

@@ -1,5 +1,5 @@
 import { EveError, listConnections, readEve, type ReadArgs } from './eve';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import { walletActivityDecimal, walletActivityBucket, accumulateWalletActivity, walletActivityProject, walletActivityExpiry } from './wallet-analytics';
 import type { MarketTransactionsAnalytics, MarketTransactionCell, MarketTransactionType } from './market-transactions-types';
@@ -117,7 +117,7 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
   const completed = now();
   if (Date.parse(retrievedAt) > completed + 60000) return invalid();
   const cacheExpires = timestamp(walletActivityExpiry(response, Date.parse(retrievedAt)));
-  const freshness: MarketTransactionsAnalytics['freshness'] = { state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= completed ? 'stale' : 'fresh', retrievedAt, cacheExpires, lastModified: headerDate(response.lastModified) };
+  const freshness: MarketTransactionsAnalytics['freshness'] = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires, lastModified: headerDate(response.lastModified) };
   const kind = selection.fromId === null && response.data.length === 0 ? 'complete_returned_window' : 'partial';
   const result: MarketTransactionsAnalytics = {
     ...blank(selection, completed, kind === 'complete_returned_window' && freshness.state === 'fresh' ? 'ready' : 'partial',
@@ -131,24 +131,39 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
   return result;
 }
 
+export function createMarketReadBudget(now: () => number, caller?: AbortSignal) {
+  const duration = 55000, deadline = now() + duration, timer = AbortSignal.timeout(duration);
+  const signal = caller ? AbortSignal.any([caller, timer]) : timer;
+  const expired = () => signal.aborted || now() >= deadline;
+  function check() {
+    caller?.throwIfAborted();
+    if (expired()) throw new EveError('The market activity request reached its time limit. Refresh to try again.', 504);
+  }
+  return { signal, expired, check };
+}
+
 /** One owned cursor batch. No raw transaction rows, extra feeds, retention or writes. */
 export function createMarketTransactionsReader(dependencies: Dependencies) {
-  return async (user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<MarketTransactionsAnalytics> => {
+  return async (user: string, input: unknown, options: { signal?: AbortSignal; budget?: ReturnType<typeof createMarketReadBudget> } = {}): Promise<MarketTransactionsAnalytics> => {
     const selection = validateMarketTransactionsArgs(input), now = dependencies.now ?? Date.now;
     if (typeof user !== 'string' || !user) throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const { signal, expired } = options.budget ?? createMarketReadBudget(now, options.signal);
+    const timedOut = () => blank(selection, now(), 'unavailable', 'The market activity request was cancelled or reached its time limit. Refresh to try again.');
     signal.throwIfAborted();
     let connection: { characterId: number; scopes: string[] } | undefined;
     try { connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selection.characterId); }
-    catch { return blank(selection, now(), 'unavailable', signal.aborted ? 'The market activity request was cancelled or reached its time limit.' : 'Connection status could not be checked. Refresh to try again.'); }
+    catch { return expired() ? timedOut() : blank(selection, now(), 'unavailable', 'Connection status could not be checked. Refresh to try again.'); }
+    if (expired()) return timedOut();
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     if (!connection.scopes.includes(scopes[selection.entity])) return blank(selection, now(), 'needs_permission', 'This character has not granted the required wallet read permission. Review Connections; no extra access is requested automatically.');
     try {
       const args: ReadArgs = { characterId: selection.characterId, entity: selection.entity, dataset: 'wallet_transactions', ...(selection.division === null ? {} : { division: selection.division }), ...(selection.fromId === null ? {} : { fromId: selection.fromId }) };
       const response = await abortable(() => dependencies.transactions(user, args, signal, { maxResponseBytes: responseByteLimit }), signal);
-      const result = summarize(selection, response, now); signal.throwIfAborted(); return result;
+      if (expired()) return timedOut();
+      const result = summarize(selection, response, now);
+      return expired() ? timedOut() : result;
     } catch (error) {
-      if (signal.aborted) return blank(selection, now(), 'unavailable', 'The market activity request was cancelled or reached its time limit. Refresh to try again.');
+      if (expired()) return timedOut();
       if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selection, now(), 'unavailable', 'The connection changed or its authorization expired. Reload connection status before trying again.');
       if (error instanceof EveError && error.status === 403) return blank(selection, now(), 'unavailable', 'EVE denied this wallet read. Check the saved permission and, for corporation wallets, the character’s current corporation roles.');
       if (error instanceof EveError && error.status === 429) return blank(selection, now(), 'unavailable', 'EVE is rate limiting requests. Wait before refreshing; no automatic retry was made.');
@@ -156,4 +171,7 @@ export function createMarketTransactionsReader(dependencies: Dependencies) {
     }
   };
 }
-export const readMarketTransactions = createMarketTransactionsReader({ connections: listConnections, transactions: readEve });
+export const readMarketTransactions = createMarketTransactionsReader({
+  connections: listConnections,
+  transactions: (user, args, signal, options) => readEve(user, args, signal, { ...options, includeCacheTiming: true }),
+});

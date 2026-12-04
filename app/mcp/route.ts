@@ -205,7 +205,7 @@ async function dispatch(message:unknown,req:Request,inBatch:boolean){
  if(message.method==='initialize'){
   if(inBatch)return failure(requestId,-32600,'Initialization must be sent as a single request');
   if(typeof params.protocolVersion!=='string'||!object(params.capabilities)||!object(params.clientInfo)||typeof params.clientInfo.name!=='string'||typeof params.clientInfo.version!=='string')return invalid();
-  return result({protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'OptiEVE',version:'1.1.0'},instructions:manufacturingInstructions+' '+walletHistoryInstructions});
+  return result({protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'OptiEVE',version:'1.1.0'},instructions:manufacturingInstructions+' '+walletHistoryInstructions+' Use the reported timestamps for each source and report when describing freshness and scheduled events. The hosted server clock can stay fixed while it processes rows.'});
  }
  if(message.method==='ping')return result({});
  if(message.method==='tools/list')return params.cursor!==undefined?invalid('Unknown tool-list cursor'):result({tools:toolset,...cachePolicy});

@@ -53,7 +53,7 @@ function selection(value: unknown): MailAnalyticsArgs {
 }
 function validText(value: MailText, points: number) { return value.state === 'reported' ? value.text !== null && (!value.truncated || Array.from(value.text).length === points) : value.text === null && !value.truncated; }
 function validFreshness(value: MailFreshness, accepted: boolean, now: number) {
-  return accepted ? value.retrievedAt !== null && Date.parse(value.retrievedAt) <= now + 60000 && value.state === (value.cacheExpires === null ? 'unknown' : Date.parse(value.cacheExpires) <= now ? 'stale' : 'fresh') : value.state === 'unknown' && value.retrievedAt === null && value.cacheExpires === null && value.lastModified === null;
+  return accepted ? value.retrievedAt !== null && Date.parse(value.retrievedAt) <= now + 60000 && value.state === (Date.parse(value.retrievedAt) > now || value.cacheExpires === null ? 'unknown' : Date.parse(value.cacheExpires) <= now ? 'stale' : 'fresh') : value.state === 'unknown' && value.retrievedAt === null && value.cacheExpires === null && value.lastModified === null;
 }
 export function mailAnalyticsResponse(value: unknown, input: MailAnalyticsArgs): MailAnalytics {
   const selected = selection(input), parsed = schema.safeParse(value); if (!parsed.success) throw invalid();
