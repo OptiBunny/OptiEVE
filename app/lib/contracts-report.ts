@@ -1,7 +1,8 @@
 import { readContractsAnalytics } from './contracts-analytics';
 import type { ContractRecord, ContractsAnalytics } from './contracts-analytics-types';
 
-export type ContractsReport = Omit<ContractsAnalytics, 'contracts'> & {
+export type ContractsReport = Omit<ContractsAnalytics, 'contracts' | 'coverage'> & {
+  coverage: Omit<ContractsAnalytics['coverage'], 'rows'> & { rows: number | null };
   upcomingOutstandingOffers: Pick<ContractRecord, 'contractId' | 'type' | 'offerExpiresAt'>[];
   upcomingOfferLimit: 20;
   upcomingOfferTotal: number | null;
@@ -19,7 +20,7 @@ export function projectContractsReport(value: ContractsAnalytics): ContractsRepo
     generatedAt: value.generatedAt, status: value.status, message: value.message, scope: value.scope,
     coverage: {
       kind: coverage.kind, page: coverage.page, pages: coverage.pages, nextPage: coverage.nextPage,
-      previousPage: coverage.previousPage, pageLimitReached: coverage.pageLimitReached, rows: coverage.rows,
+      previousPage: coverage.previousPage, pageLimitReached: coverage.pageLimitReached, rows: summary !== null ? coverage.rows : null,
     },
     freshness: { state: freshness.state, retrievedAt: freshness.retrievedAt, cacheExpires: freshness.cacheExpires, lastModified: freshness.lastModified },
     summary: summary === null ? null : {

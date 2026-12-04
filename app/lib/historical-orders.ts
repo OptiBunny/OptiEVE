@@ -1,6 +1,7 @@
 import { buildCharacterRequest, type CharacterReadArgs } from './character-data';
 import { EveError, listConnections, readCharacterData } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
+import { analyticsCacheFreshness } from './overview-summary';
 import { walletActivityDate, walletActivityExpiry } from './wallet-analytics';
 import type { HistoricalOrder, HistoricalOrders, HistoricalOrdersArgs, HistoricalOrderType } from './historical-orders-types';
 
@@ -118,7 +119,7 @@ function normalize(value: unknown, selected: Selection, args: CharacterReadArgs,
   const at = now();
   if (Date.parse(retrievedAt) > at + 60000) return invalid();
   const cacheExpires = walletActivityDate(walletActivityExpiry(value, Date.parse(retrievedAt)));
-  const freshness = { state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= at ? 'stale' : 'fresh', retrievedAt, cacheExpires, lastModified: headerDate(value.lastModified) } as const;
+  const freshness = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, at), retrievedAt, cacheExpires, lastModified: headerDate(value.lastModified) } as const;
   const other = included.length - expired - cancelled;
   const ready = paging.pages === 1 && freshness.state === 'fresh' && other === 0;
   const result = blank(selected, at, ready ? 'ready' : 'partial', 'One returned page of personal historical orders.');
@@ -178,4 +179,7 @@ export function createHistoricalOrdersReader(dependencies: Dependencies) {
   };
 }
 
-export const readHistoricalOrders = createHistoricalOrdersReader({ connections: listConnections, character: readCharacterData });
+export const readHistoricalOrders = createHistoricalOrdersReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

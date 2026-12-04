@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCorporationData, readPublicNames } from './eve';
-import { boundedOverviewText, overviewDate, OverviewDataError, extractionRows, freelanceRows, numericISK } from './overview-summary';
+import { analyticsCacheFreshness, boundedOverviewText, overviewDate, OverviewDataError, extractionRows, freelanceRows, numericISK } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { CorporationWorkspace, CorporationWorkspaceColumn, CorporationWorkspaceRequest, CorporationWorkspaceRow } from './corporation-workspace-types';
 
@@ -481,8 +481,8 @@ export function createCorporationWorkspaceReader(dependencies: Dependencies) {
       const completedAt = now();
       const retrievedAt = sources.map(source => source.retrievedAt).sort()[0];
       const cacheExpires = sources.every(source => source.cacheExpires !== null) ? sources.map(source => source.cacheExpires as string).sort()[0] : null;
-      const stale = sources.some(source => source.cacheExpires !== null && Date.parse(source.cacheExpires) <= completedAt);
-      return { ...blank(selected, completedAt, rendered.coverage === 'complete' && cacheExpires !== null && !stale && !namesIncomplete ? 'ready' : 'partial', rendered.message), ...rendered, ...(corporationId === undefined ? {} : { corporationId }), retrievedAt, cacheExpires, sources, message: rendered.message + (cacheExpires === null ? ' At least one snapshot has unknown cache freshness; refresh before relying on it.' : stale ? ' At least one snapshot has reached its reported cache expiry; refresh before relying on it.' : '') };
+      const freshness = sources.map(source => analyticsCacheFreshness(source.retrievedAt, source.cacheExpires, completedAt));
+      return { ...blank(selected, completedAt, rendered.coverage === 'complete' && freshness.every(state => state === 'fresh') && !namesIncomplete ? 'ready' : 'partial', rendered.message), ...rendered, ...(corporationId === undefined ? {} : { corporationId }), retrievedAt, cacheExpires, sources, message: rendered.message + (freshness.includes('unknown') ? ' At least one snapshot has unknown cache freshness; refresh before relying on it.' : freshness.includes('stale') ? ' At least one snapshot has reached its reported cache expiry; refresh before relying on it.' : '') };
     } catch (error) {
       if (signal.aborted) return blank(selected, now(), 'unavailable', 'The request was cancelled or reached its time limit. Load the view again to retry.');
       if (error instanceof EveError && error.status === 403) return blank(selected, now(), 'unavailable', 'EVE denied this read. Check the granted read permission and the character’s corporation role; no additional role is requested automatically.');
@@ -493,4 +493,8 @@ export function createCorporationWorkspaceReader(dependencies: Dependencies) {
   };
 }
 
-export const readCorporationWorkspace = createCorporationWorkspaceReader({ connections: listConnections, corporation: readCorporationData, publicNames: readPublicNames });
+export const readCorporationWorkspace = createCorporationWorkspaceReader({
+  connections: listConnections,
+  corporation: (user, args, signal) => readCorporationData(user, args, signal, { includeCacheTiming: true }),
+  publicNames: (ids, signal) => readPublicNames(ids, signal, { includeCacheTiming: true }),
+});

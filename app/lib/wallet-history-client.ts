@@ -27,7 +27,7 @@ const schema = z.strictObject({
     previous: z.strictObject({ startsAt: date, endsBefore: date, retentionClipped: z.boolean(), ...bucket, earliest: date.nullable(), latest: date.nullable() }),
     observedDelta: z.strictObject({ incomingISK: signed, outgoingISK: signed, netISK: signed }).nullable(),
   }).optional(),
-  lastCapture: z.strictObject({ at: date, pagesRead: z.number().int().min(1).max(4), pagesAdvertised: id.nullable(), entriesRead: count, addedEntries: count, coverage: z.enum(['returned_pages', 'partial', 'unknown']), freshness: z.enum(['fresh', 'stale', 'unknown']), retrievedAt: date, cacheExpires: date.nullable() }).nullable(),
+  lastCapture: z.strictObject({ at: date, latestPageCompletedAt: date.optional(), pagesRead: z.number().int().min(1).max(4), pagesAdvertised: id.nullable(), entriesRead: count, addedEntries: count, coverage: z.enum(['returned_pages', 'partial', 'unknown']), freshness: z.enum(['fresh', 'stale', 'unknown']), retrievedAt: date, cacheExpires: date.nullable() }).nullable(),
   limits: z.strictObject({ maxPages: z.literal(4), maxEvents: z.literal(10000) }), precisionPolicy: text, limitations: z.array(text).max(20),
 });
 const argsSchema = z.discriminatedUnion('operation', [
@@ -114,11 +114,16 @@ export function walletHistoryResponse(value: unknown, input: WalletHistoryArgs):
       args.operation === 'capture' && (!result.settings.enabled || result.lastCapture === null) ||
       args.operation === 'clear' && (result.settings.enabled || report.entries || result.lastCapture !== null)) throw invalid();
   const capture = result.lastCapture;
+  if (capture?.latestPageCompletedAt !== undefined) {
+    const difference = Date.parse(capture.latestPageCompletedAt) - Date.parse(capture.at);
+    if (difference <= 0 || difference > 60000) throw invalid();
+  }
   if (capture && (Date.parse(capture.at) > generated + 60000 || Date.parse(capture.retrievedAt) > Date.parse(capture.at) + 60000 ||
       capture.entriesRead > capture.pagesRead * 2500 || capture.addedEntries > capture.entriesRead ||
       capture.pagesAdvertised !== null && capture.pagesAdvertised < capture.pagesRead ||
       capture.coverage !== (capture.pagesAdvertised === null ? 'unknown' : capture.pagesRead === capture.pagesAdvertised ? 'returned_pages' : 'partial') ||
-      capture.freshness !== (capture.cacheExpires === null ? 'unknown' : Date.parse(capture.cacheExpires) <= Date.parse(capture.at) ? 'stale' : 'fresh'))) throw invalid();
+      capture.freshness !== (capture.cacheExpires === null || Date.parse(capture.retrievedAt) > Date.parse(capture.at)
+        ? 'unknown' : Date.parse(capture.cacheExpires) <= Date.parse(capture.latestPageCompletedAt ?? capture.at) ? 'stale' : 'fresh'))) throw invalid();
   return result;
 }
 
@@ -137,6 +142,9 @@ export async function fetchWalletHistory(input: WalletHistoryArgs, signal?: Abor
   const timer = setTimeout(abort, 90000); let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
     const response = await abortable(() => fetch('/api/eve/wallet-history', { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args), signal: controller.signal }), controller.signal);
+    if (response.status === 409 && response.headers.get('x-optieve-wallet-history') === 'full') {
+      throw new ConnectionResponseError('Private history storage is full. Shorten retention or clear history before capturing again. No new events were saved.', 409);
+    }
     if (!response.ok) throw new ConnectionResponseError(response.status === 401 ? 'Sign in again to use wallet history.' : response.status === 404 ? 'This character is no longer connected. Reload connection status.' : response.status === 403 ? 'Wallet history access was denied. Review the connection and its read permission.' : response.status === 409 ? 'Wallet history changed during this request. Reload saved history before trying again.' : 'The wallet history action could not be confirmed. Reload saved history before trying again.', response.status);
     if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json' || !response.body) throw invalid();
     reader = response.body.getReader(); const decoder = new TextDecoder('utf-8', { fatal: true }); let received = 0, body = '';

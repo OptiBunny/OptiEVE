@@ -70,7 +70,7 @@ export function characterAnalyticsResponse(value: unknown, args: CharacterAnalyt
   const result = parsed.data, sections = [result.skills, result.queue, result.attributes], generated = Date.parse(result.generatedAt);
   for (const part of sections) {
     if (part.data === null) { if (['ready', 'partial'].includes(part.status) || part.retrievedAt !== null || part.cacheExpires !== null || part.freshness !== 'unknown') throw invalid(); }
-    else if (part.retrievedAt === null || part.freshness !== (part.cacheExpires === null ? 'unknown' : Date.parse(part.cacheExpires) <= generated ? 'stale' : 'fresh') || part.status !== (part.freshness === 'fresh' ? 'ready' : 'partial')) throw invalid();
+    else if (part.retrievedAt === null || part.freshness !== (Date.parse(part.retrievedAt) > generated || part.cacheExpires === null ? 'unknown' : Date.parse(part.cacheExpires) <= generated ? 'stale' : 'fresh') || part.status !== (part.freshness === 'fresh' ? 'ready' : 'partial')) throw invalid();
   }
   const expectedStatus = sections.every(part => part.status === 'ready') ? 'ready' : sections.some(part => part.data !== null) ? 'partial' : sections.every(part => part.status === 'needs_permission') ? 'needs_permission' : sections.some(part => part.status === 'error') ? 'error' : 'unavailable';
   if (result.status !== expectedStatus || result.skills.data && !skillSummariesMatch(result.skills.data)) throw invalid();
@@ -151,7 +151,7 @@ export function walletAnalyticsResponse(value: unknown, args: WalletAnalyticsArg
   }
   const total = { ...coverage, totals: result.totals }, more = coverage.pages === null ? null : coverage.page < coverage.pages;
   const kind = coverage.pages === null ? 'unknown' : coverage.page === 1 && coverage.pages === 1 ? 'complete_returned_window' : 'partial';
-  const expectedFreshness = result.freshness.cacheExpires === null ? 'unknown' : Date.parse(result.freshness.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh';
+  const expectedFreshness = result.freshness.retrievedAt === null || Date.parse(result.freshness.retrievedAt) > Date.parse(result.generatedAt) || result.freshness.cacheExpires === null ? 'unknown' : Date.parse(result.freshness.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh';
   if (!validBucket(total) || !matchingBuckets(result.daily, total) || !matchingBuckets(result.categories, total) || !matchingIntersections(result, total) || result.categories.some(row => row.label !== categoryLabels[row.id]) ||
       coverage.pages !== null && coverage.pages < coverage.page || coverage.nextPage !== (more && coverage.page < 500 ? coverage.page + 1 : null) || coverage.pageLimitReached !== (coverage.page === 500 && more !== false) || coverage.kind !== kind ||
       result.freshness.retrievedAt === null || result.freshness.state !== expectedFreshness || result.status !== (kind === 'complete_returned_window' && !coverage.missingAmountEntries && expectedFreshness === 'fresh' ? 'ready' : 'partial') ||

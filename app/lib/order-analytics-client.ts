@@ -30,7 +30,7 @@ export function orderAnalyticsResponse(value: unknown, input: OrderAnalyticsArgs
   const more = coverage.pages === null || page === null ? null : page < coverage.pages;
   const kind = corporation ? coverage.pages === null ? 'unknown' : page === 1 && coverage.pages === 1 ? 'complete_returned_response' : 'partial' : 'complete_returned_response';
   if (corporation && result.corporationId === null || !corporation && coverage.pages !== null || coverage.kind !== kind || coverage.pages !== null && page !== null && coverage.pages < page || coverage.nextPage !== (more && page !== null && page < 500 ? page + 1 : null) || coverage.pageLimitReached !== (page === 500 && more !== false) ||
-      fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > Date.parse(result.generatedAt) + 60000 || fresh.state !== (fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh') || result.summary === null) throw invalid();
+      fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > Date.parse(result.generatedAt) + 60000 || fresh.state !== (Date.parse(fresh.retrievedAt) > Date.parse(result.generatedAt) || fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh') || result.summary === null) throw invalid();
   const summary = result.summary, orders = result.orders, now = Date.parse(result.generatedAt);
   const catalog = new Map<number, { name: string; mapped: boolean }>();
   for (const row of orders) { const known = catalog.get(row.typeId); if (known && (known.name !== row.name || known.mapped !== row.mapped)) throw invalid(); catalog.set(row.typeId, row); }

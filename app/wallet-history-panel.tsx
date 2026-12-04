@@ -32,6 +32,7 @@ export function WalletHistoryResults({ result }: { result: WalletHistoryView }) 
     {report.entries > 0 && <div className="overview-cards"><article className="overview-card"><h3>Saved daily activity</h3><CashFlowBars title="Saved daily incoming and outgoing (UTC)" rows={report.daily.map(row => ({ ...row, label: row.date }))} coverageLabel="saved observations only" emptyLabel="No saved daily observations."/></article><article className="overview-card"><h3>Saved activity categories</h3><CashFlowBars title="Saved incoming and outgoing by category" rows={report.categories.map(row => ({ ...row, label: row.label }))} coverageLabel="saved observations only" emptyLabel="No saved activity categories."/></article></div>}
     <details className="overview-freshness"><summary>Saved coverage, precision &amp; capture details</summary><p>First saved entry in period: {time(report.earliest)}<br/>Last saved entry in period: {time(report.latest)}</p>
       {lastCapture ? <><p>Last saved capture · journal read completed: {time(lastCapture.at)}<br/>Read {lastCapture.pagesRead} of {lastCapture.pagesAdvertised ?? 'unknown'} advertised pages · {lastCapture.entriesRead} returned entries · {lastCapture.addedEntries} newly saved</p><p>Capture coverage: {lastCapture.coverage.replaceAll('_', ' ')}. Reading all advertised pages does not establish a complete calendar period.</p><p>Source freshness when journal read completed: {lastCapture.freshness}<br/>Retrieved: {time(lastCapture.retrievedAt)}<br/>Cache expiry then: {time(lastCapture.cacheExpires)}</p></> : <p>No successful capture is recorded.</p>}
+      {lastCapture?.latestPageCompletedAt && <p>The clock reached {time(lastCapture.latestPageCompletedAt)} while reading the journal, then moved back before the capture finished.</p>}
       <p>Each manual capture reads at most {result.limits.maxPages} pages. Saved history is bounded to {result.limits.maxEvents.toLocaleString()} entries.</p><p>{result.precisionPolicy}</p>{result.limitations.map((note, index) => <p key={index}>{note}</p>)}
     </details>
     <p className="overview-hint">The connected OptiEVE tools in your private ChatGPT chat use this same report. Ask for saved wallet cash flow for a character and period; a report does not trigger a capture.</p>
@@ -50,7 +51,7 @@ export default function WalletHistoryPanel({ characters, openConnections, initia
     clear(); const controller = new AbortController(); request.current = controller; setBusy(args.operation);
     try {
       const value = await fetchWalletHistory(args, controller.signal);
-      if (request.current === controller && !controller.signal.aborted) { setAccessDenied(!value.observationsAvailable); setResult(value); setDays(value.report.days); setRetentionDays(value.settings.retentionDays); }
+      if (request.current === controller && !controller.signal.aborted) { setAccessDenied(!value.observationsAvailable); setResult(value); setRetentionDays(value.settings.retentionDays); }
     } catch (failure) {
       if (request.current !== controller || controller.signal.aborted) return;
       if (failure instanceof ConnectionResponseError && failure.status === 403) setAccessDenied(true);
@@ -71,6 +72,9 @@ export default function WalletHistoryPanel({ characters, openConnections, initia
       <button className="button secondary" disabled={!permitted} onClick={() => void act({ characterId, operation: 'configure', enabled: true, retentionDays })}>{result.settings.enabled ? 'Save retention' : 'Enable private history'}</button>
       {result.settings.enabled && <><button className="small" onClick={() => void act({ characterId, operation: 'configure', enabled: false })}>Pause captures</button><button className="button secondary" disabled={!permitted} onClick={() => void act({ characterId, operation: 'capture' })}>Capture recent journal now</button></>}</div><p className="overview-hint">Saving a shorter retention removes older observations. Reports exclude expired entries immediately; physical cleanup happens on the next settings change, capture or erase, with no background deletion. EVE’s available journal window limits what a capture can retrieve; selecting a longer period cannot recover missing past data.</p>
       <div className="analytics-section"><label htmlFor="wallet-history-erase"><input id="wallet-history-erase" type="checkbox" checked={eraseConfirmed} onChange={event => setEraseConfirmed(event.target.checked)}/> I want to erase this character’s saved wallet history and turn captures off.</label><p><button className="small" disabled={!eraseConfirmed} onClick={() => { if (eraseConfirmed) void act({ characterId, operation: 'clear', confirm: 'delete_wallet_history' }); }}>Erase saved history</button></p><p className="overview-hint">Erasing cannot remove earlier chat results or external backups.</p></div>
-    </article><WalletHistoryResults result={result}/></>}
+    </article>
+    {result.observationsAvailable && (result.report.days !== days || (comparePrevious && !result.comparison)) &&
+      <p className="overview-hint">This action returned a {result.report.days}-day summary. Reload saved history for the selected {days}-day {comparePrevious ? 'comparison' : 'report'}.</p>}
+    <WalletHistoryResults result={result}/></>}
   </section>;
 }

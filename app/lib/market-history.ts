@@ -1,5 +1,5 @@
 import { EveError } from './eve';
-import { readManufacturingMarketHistory } from './manufacturing-market';
+import { ManufacturingMarketNotFoundError, readManufacturingMarketHistory } from './manufacturing-market';
 import type { MarketHistoryArgs, MarketHistoryResponse } from './market-history-types';
 
 type Options = { signal?: AbortSignal };
@@ -31,8 +31,9 @@ export function createRegionalMarketHistoryReader(read: Reader = readManufacturi
       const result = await read(selected, { signal });
       if (signal?.aborted) throw new EveError('The public market history request was cancelled.', 503);
       return result;
-    } catch {
+    } catch (error) {
       if (signal?.aborted) throw new EveError('The public market history request was cancelled.', 503);
+      if (error instanceof ManufacturingMarketNotFoundError) throw new EveError('This public region or item history was not found. Review the selection.', 404);
       throw new EveError('Public market history is temporarily unavailable. Please try again.', 502);
     }
   };

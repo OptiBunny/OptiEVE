@@ -17,8 +17,9 @@ function MarketHistoryWindow({ result }: { result: MarketHistoryResponse }) {
     <p>Through {lastDay(result.window)} UTC. Each reported day in the loaded window has equal weight. Prices are rounded to eight decimal places.</p>
     <dl>{([7, 30] as const).map(days => {
       const { count, price } = trailingMarketPrice(result, days);
-      return <div key={days}><dt>Last {days} days</dt>
-        <dd>{price === null ? 'Unknown' : formatISK(price) + ' ISK'} · {count} of {days} days observed</dd>
+      const loaded = Math.min(days, result.window.days);
+      return <div key={days}><dt>Last {days} days{loaded < days && ' (' + loaded + ' loaded)'}</dt>
+        <dd>{price === null ? 'Unknown' : formatISK(price) + ' ISK'} · {count} of {loaded} {loaded === 1 ? 'day' : 'days'} observed</dd>
       </div>;
     })}</dl>
     {gaps.length > 0 && <details><summary>Missing dates in the loaded window ({result.window.missingDays})</summary>

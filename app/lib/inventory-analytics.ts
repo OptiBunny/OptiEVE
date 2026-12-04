@@ -1,6 +1,6 @@
 import { EveError, listConnections, readEve, type ReadArgs } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
 import type { InventoryAnalytics, InventoryAnalyticsArgs, InventoryLocationKind } from './inventory-analytics-types';
 
 type Dependencies = {
@@ -66,13 +66,8 @@ function expiry(response: Record<string, unknown>, received: number): string | n
   if (!integer(age, 0, 604800)) return null;
   const maxAgeDirective = directives.find(value => /^\s*max-age(?=\s*(?:=|$))/i.test(value));
   const match = maxAgeDirective && /^\s*max-age=(\d+)\s*$/i.exec(maxAgeDirective), maxAge = match ? Number(match[1]) : null;
-  const cached = integer(maxAge, 0, 604800) && date !== null && date <= received + 60000 ? Math.min(date + maxAge * 1000, received + (maxAge - age) * 1000) : null;
-  // An explicit max-age cannot fall back to Expires when its evidence is unusable.
-  if (maxAgeDirective && cached === null) return null;
-  const until = expires === null ? cached : cached === null ? expires : Math.min(expires, cached);
-  // Optional cache metadata must stay in the browser DTO's four-digit UTC-year domain.
-  const normalized = until === null ? null : new Date(until).toISOString();
-  return normalized?.length === 24 ? normalized : null;
+  if (maxAgeDirective && !integer(maxAge, 0, 604800)) return null;
+  return analyticsCacheExpiry(expires, date, received, age, maxAge, response.cacheTiming);
 }
 async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
@@ -89,13 +84,13 @@ function blank(selected: Selection, at: number, status: InventoryAnalytics['stat
     freshness: { state: 'unknown', retrievedAt: null, cacheExpires: null, lastModified: null }, summary: null, categories: [], groups: [], types: [], locations: [], limitations: [...limitations],
   };
 }
-function summarize(selected: Selection, response: unknown, completed: number): InventoryAnalytics {
+function summarize(selected: Selection, response: unknown, now: () => number): InventoryAnalytics {
   if (!record(response) || response.characterId !== selected.characterId || response.entity !== selected.entity || response.dataset !== 'assets' || response.page !== selected.page ||
       response.division != null || selected.entity === 'corporation' && !integer(response.corporationId) || selected.entity === 'character' && response.corporationId != null ||
       response.pages !== null && !integer(response.pages) || typeof response.pages === 'number' && response.pages < selected.page ||
       !Array.isArray(response.data) || response.data.length > 1000) return invalid();
   const retrievedAt = overviewDate(response.retrievedAt);
-  if (!retrievedAt || Date.parse(retrievedAt) > completed + 60000) return invalid();
+  if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return invalid();
   const pages = response.pages as number | null, more = pages === null ? null : selected.page < pages, nextPage = more === true && selected.page < 500 ? selected.page + 1 : null;
   if (response.nextPage !== nextPage || response.pageLimit !== undefined && response.pageLimit !== 500 || response.morePagesAvailable !== undefined && response.morePagesAvailable !== more || response.pageLimitReached !== undefined && response.pageLimitReached !== (selected.page === 500 && more !== false)) return invalid();
   const ids = new Set<number>(), types = new Map<number, InventoryAnalytics['types'][number]>();
@@ -131,7 +126,14 @@ function summarize(selected: Selection, response: unknown, completed: number): I
     const group = groups.get(type.groupId) ?? { groupId: type.groupId, name: type.groupName, categoryId: type.categoryId, categoryName: type.categoryName, records: 0, typeCount: 0 };
     group.records += type.records; group.typeCount++; groups.set(type.groupId, group);
   }
-  const cacheExpires = expiry(response, Date.parse(retrievedAt)), state = cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= completed ? 'stale' : 'fresh';
+  const groupsByRecordCount = {
+    types: [...types.values()].sort((a, b) => b.records - a.records || a.typeId - b.typeId),
+    categories: [...categories.values()].sort((a, b) => b.records - a.records || (a.categoryId ?? Number.MAX_SAFE_INTEGER) - (b.categoryId ?? Number.MAX_SAFE_INTEGER)),
+    groups: [...groups.values()].sort((a, b) => b.records - a.records || (a.groupId ?? Number.MAX_SAFE_INTEGER) - (b.groupId ?? Number.MAX_SAFE_INTEGER)),
+    locations: [...locations.values()].map(({ locationId, kind, records, typeCount }) => ({ locationId, kind, records, typeCount })).sort((a, b) => b.records - a.records || a.locationId - b.locationId),
+  };
+  const completed = now();
+  const cacheExpires = expiry(response, Date.parse(retrievedAt)), state = analyticsCacheFreshness(retrievedAt, cacheExpires, completed);
   const kind = pages === null ? 'unknown' : pages === 1 && selected.page === 1 ? 'complete_returned_list' : 'partial';
   const complete = kind === 'complete_returned_list' && state === 'fresh' && unmappedTypeRecords === 0;
   return {
@@ -140,15 +142,12 @@ function summarize(selected: Selection, response: unknown, completed: number): I
     coverage: { kind, page: selected.page, pages, nextPage, previousPage: selected.page > 1 ? selected.page - 1 : null, pageLimitReached: selected.page === 500 && more !== false, records: ids.size },
     freshness: { state, retrievedAt, cacheExpires, lastModified: headerTime(response.lastModified) === null ? null : new Date(headerTime(response.lastModified)!).toISOString() },
     summary: { records: ids.size, types: types.size, locations: locations.size, singletonRecords, blueprintCopyRecords, blueprintCopyUnknownRecords, unmappedTypeRecords },
-    types: [...types.values()].sort((a, b) => b.records - a.records || a.typeId - b.typeId),
-    categories: [...categories.values()].sort((a, b) => b.records - a.records || (a.categoryId ?? Number.MAX_SAFE_INTEGER) - (b.categoryId ?? Number.MAX_SAFE_INTEGER)),
-    groups: [...groups.values()].sort((a, b) => b.records - a.records || (a.groupId ?? Number.MAX_SAFE_INTEGER) - (b.groupId ?? Number.MAX_SAFE_INTEGER)),
-    locations: [...locations.values()].map(({ locationId, kind, records, typeCount }) => ({ locationId, kind, records, typeCount })).sort((a, b) => b.records - a.records || a.locationId - b.locationId),
+    ...groupsByRecordCount,
   };
 }
 /** Server-only reuse of the bounded asset page validator; callers must project private IDs away. */
 export function projectInventoryAnalyticsPage(input: unknown, response: unknown, completed: number): InventoryAnalytics {
-  return summarize(validateInventoryAnalyticsArgs(input), response, completed);
+  return summarize(validateInventoryAnalyticsArgs(input), response, () => completed);
 }
 
 /** Current-page summaries only; no private raw rows or derived history are persisted. */
@@ -156,18 +155,24 @@ export function createInventoryAnalyticsReader(dependencies: Dependencies) {
   return async (user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<InventoryAnalytics> => {
     const selected = validateInventoryAnalyticsArgs(input), now = dependencies.now ?? Date.now;
     if (!user || typeof user !== 'string') throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const budget = 55000, deadline = now() + budget, timer = AbortSignal.timeout(budget);
+    const signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
+    const expired = (at = now()) => signal.aborted || at >= deadline;
+    const timedOut = () => blank(selected, now(), 'unavailable', 'The inventory request was cancelled or reached its time limit. Refresh to try again.');
     signal.throwIfAborted();
     let connection: { characterId: number; scopes: string[] } | undefined;
     try { connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId); }
-    catch { return blank(selected, now(), 'unavailable', signal.aborted ? 'The inventory request was cancelled or reached its time limit.' : 'Connection status could not be checked. Refresh to try again.'); }
+    catch { return expired() ? timedOut() : blank(selected, now(), 'unavailable', 'Connection status could not be checked. Refresh to try again.'); }
+    if (expired()) return timedOut();
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     if (!connection.scopes.includes(scopes[selected.entity])) return blank(selected, now(), 'needs_permission', 'The selected character has not granted the required inventory read permission. Review Connections; permissions are never added automatically.');
     try {
       const response = await abortable(() => dependencies.assets(user, { ...selected, dataset: 'assets' }, signal), signal);
-      return summarize(selected, response, now());
+      if (expired()) return timedOut();
+      const view = summarize(selected, response, now);
+      return expired() ? timedOut() : view;
     } catch (error) {
-      if (signal.aborted) return blank(selected, now(), 'unavailable', 'The inventory request was cancelled or reached its time limit. Refresh to try again.');
+      if (expired()) return timedOut();
       if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selected, now(), 'unavailable', 'The connection changed or its authorization expired. Reload connection status before trying again.');
       if (error instanceof EveError && error.status === 403) return blank(selected, now(), 'unavailable', selected.entity === 'corporation' ? 'EVE denied this read. Check the character’s inventory permission and required corporation role.' : 'EVE denied this inventory read. Check the character’s granted permission.');
       if (error instanceof EveError && error.status === 429) return blank(selected, now(), 'unavailable', 'EVE is rate limiting requests. Wait before refreshing the selected page.');
@@ -175,4 +180,7 @@ export function createInventoryAnalyticsReader(dependencies: Dependencies) {
     }
   };
 }
-export const readInventoryAnalytics = createInventoryAnalyticsReader({ connections: listConnections, assets: readEve });
+export const readInventoryAnalytics = createInventoryAnalyticsReader({
+  connections: listConnections,
+  assets: (user, args, signal) => readEve(user, args, signal, { includeCacheTiming: true }),
+});

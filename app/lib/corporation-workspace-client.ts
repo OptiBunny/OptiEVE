@@ -39,10 +39,11 @@ export function corporationWorkspaceResponse(value: unknown, args: CorporationWo
   if (value.status === 'ready' || value.status === 'partial') {
     if (!metadataDate(value.retrievedAt) || value.coverage === 'unavailable' || value.sources.length === 0) return invalid();
     const sources = value.sources as CorporationWorkspace['sources'];
+    const generatedAt = value.generatedAt;
     const earliestRead = sources.map(source => source.retrievedAt).sort()[0];
     const earliestExpiry = sources.every(source => source.cacheExpires !== null) ? sources.map(source => source.cacheExpires as string).sort()[0] : null;
     if (value.retrievedAt !== earliestRead || value.cacheExpires !== earliestExpiry ||
-        value.status === 'ready' && (value.coverage !== 'complete' || earliestExpiry === null || Date.parse(earliestExpiry) <= Date.parse(value.generatedAt))) return invalid();
+        value.status === 'ready' && (value.coverage !== 'complete' || earliestExpiry === null || earliestExpiry <= generatedAt || sources.some(source => source.retrievedAt > generatedAt))) return invalid();
   }
   const columns = value.columns;
   if (!columns.every(column => record(column) && typeof column.key === 'string' && /^[a-z][A-Za-z0-9]{0,40}$/.test(column.key) &&

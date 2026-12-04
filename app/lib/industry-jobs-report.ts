@@ -4,7 +4,8 @@ import type { IndustryAnalytics, IndustryJob, IndustrySchedule } from './industr
 
 type BriefingJob = Pick<IndustryJob, 'jobId' | 'activityId' | 'activityLabel' | 'status' | 'blueprintTypeId' | 'blueprintName' | 'productTypeId' | 'productName' | 'runs' | 'startAt' | 'endAt' | 'pauseAt'>;
 type AttentionReason = 'reported_ready' | 'active_past_end' | 'reported_paused';
-export type IndustryJobsReport = Omit<IndustryAnalytics, 'jobs' | 'activityCounts'> & {
+export type IndustryJobsReport = Omit<IndustryAnalytics, 'jobs' | 'activityCounts' | 'coverage'> & {
+  coverage: Omit<IndustryAnalytics['coverage'], 'rows'> & { rows: number | null };
   topActivities: IndustryAnalytics['activityCounts'];
   activityGroupTotal: number | null;
   activityGroupsOmitted: number | null;
@@ -51,7 +52,7 @@ export function projectIndustryJobsReport(value: IndustryAnalytics): IndustryJob
     includeCompleted: value.includeCompleted, generatedAt: value.generatedAt, status: value.status,
     message: value.message, scope: value.scope,
     coverage: { kind: coverage.kind, page: coverage.page, pages: coverage.pages, nextPage: coverage.nextPage,
-      previousPage: coverage.previousPage, pageLimitReached: coverage.pageLimitReached, rows: coverage.rows },
+      previousPage: coverage.previousPage, pageLimitReached: coverage.pageLimitReached, rows: summary !== null ? coverage.rows : null },
     freshness: { state: freshness.state, retrievedAt: freshness.retrievedAt, cacheExpires: freshness.cacheExpires, lastModified: freshness.lastModified },
     summary: summary === null ? null : { jobs: summary.jobs, active: summary.active, ready: summary.ready, paused: summary.paused,
       activePastEnd: summary.activePastEnd, activeDueWithin24h: summary.activeDueWithin24h,

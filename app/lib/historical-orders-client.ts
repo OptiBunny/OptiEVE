@@ -55,7 +55,7 @@ export function historicalOrdersResponse(value: unknown, args: HistoricalOrdersA
       coverage.nextPage !== (coverage.pages !== null && page < coverage.pages && page < 500 ? page + 1 : null) ||
       coverage.pageLimitReached !== (page === 500 && (coverage.pages === null || coverage.pages > page)) ||
       freshness.retrievedAt === null || Date.parse(freshness.retrievedAt) > Date.parse(result.generatedAt) + 60000 ||
-      freshness.state !== (freshness.cacheExpires === null ? 'unknown' : freshness.cacheExpires <= result.generatedAt ? 'stale' : 'fresh')) throw invalid();
+      freshness.state !== (freshness.retrievedAt > result.generatedAt || freshness.cacheExpires === null ? 'unknown' : freshness.cacheExpires <= result.generatedAt ? 'stale' : 'fresh')) throw invalid();
   const used = new Set(orders.map(order => order.typeId));
   if (types.length !== used.size || types.some((type, index) => !used.has(type.typeId) ||
       (index > 0 && types[index-1].typeId >= type.typeId) || (!type.mapped && type.name !== 'Type ' + type.typeId))) throw invalid();

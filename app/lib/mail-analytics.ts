@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { buildCharacterRequest } from './character-data';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { MailAnalytics, MailAnalyticsArgs, MailDaily, MailEvidenceStatus, MailFreshness, MailHeader, MailHeaderLabel, MailLabel, MailText } from './mail-analytics-types';
 
@@ -142,7 +142,7 @@ function headerSource(accepted: ReturnType<typeof envelope>, selected: MailAnaly
 }
 function finish(result: MailAnalytics, at: number): MailAnalytics {
   result.generatedAt = new Date(at).toISOString();
-  for (const source of [result.labels, result.headers]) if (source.data !== null) source.freshness.state = source.freshness.cacheExpires === null ? 'unknown' : Date.parse(source.freshness.cacheExpires) <= at ? 'stale' : 'fresh';
+  for (const source of [result.labels, result.headers]) if (source.data !== null) source.freshness.state = analyticsCacheFreshness(source.freshness.retrievedAt, source.freshness.cacheExpires, at);
   if (result.labels.data !== null) {
     const { summary } = result.labels.data;
     result.labels.status = result.labels.freshness.state === 'fresh' && result.labels.data.totalUnread !== null && result.labels.data.rows !== null &&
@@ -196,4 +196,7 @@ export function createMailAnalyticsReader(dependencies: Dependencies) {
     catch { return signal.aborted || now() >= deadline ? cancelled() : blank(selected, now(), 'error', 'Mail evidence exceeded the accepted response format or limits. No partial projection was returned.'); }
   };
 }
-export const getMailAnalytics = createMailAnalyticsReader({ connections: listConnections, character: readCharacterData });
+export const getMailAnalytics = createMailAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

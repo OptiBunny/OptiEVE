@@ -28,7 +28,7 @@ export function planetaryAnalyticsResponse(value: unknown, input: PlanetaryAnaly
   for (const item of [colonies, layout]) {
     const fresh = item.freshness;
     if (item.status === 'ready') {
-      if (item.rows === null || fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > now + 60000 || fresh.state !== (fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= now ? 'stale' : 'fresh')) throw invalid();
+      if (item.rows === null || fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > now + 60000 || fresh.state !== (Date.parse(fresh.retrievedAt) > now || fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= now ? 'stale' : 'fresh')) throw invalid();
     } else if (item.rows !== null || fresh.state !== 'unknown' || fresh.retrievedAt !== null || fresh.cacheExpires !== null || fresh.lastModified !== null) throw invalid();
   }
   if (colonies.status !== 'ready' && (result.colony !== null || layout.status !== 'not_requested') || result.colony !== null && colonies.rows === 0 || result.colony === null && layout.status !== 'not_requested') throw invalid();

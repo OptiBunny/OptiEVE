@@ -26,6 +26,34 @@ import NotificationsAnalyticsPanel from './notifications-analytics-panel';
 import MarketHistoryPanel from './market-history-panel';
 import BlueprintAnalyticsPanel from './blueprint-analytics-panel';
 import WorkspaceNavigation, { type WorkspaceDestination } from './workspace-navigation';
+type CopyField = 'callback' | 'scopes';
+type SetupCopy = { field: CopyField; value: string; state: 'pending' | 'copied' | 'unavailable' };
+
+function SetupCopyControls({status, origin, scopes, statusLoading}: {status: ConnectionStatus | null; origin: string; scopes: readonly string[]; statusLoading: boolean}) {
+ const callbackUrl = status?.callbackUrl || (origin ? origin + '/eve/callback' : '');
+ const scopeList = scopes.join('\n');
+ const [attempt, setAttempt] = useState<SetupCopy | null>(null);
+ if (attempt && attempt.value !== (attempt.field === 'callback' ? callbackUrl : scopeList)) {
+  setAttempt(null);
+ }
+
+ async function copy(field: CopyField, value: string) {
+  const next: SetupCopy = { field, value, state: 'pending' };
+  setAttempt(next);
+  let state: 'copied' | 'unavailable';
+  try { await navigator.clipboard.writeText(value); state = 'copied'; }
+  catch { state = 'unavailable'; }
+  setAttempt(current => current === next ? { ...next, state } : current);
+ }
+
+ return <>
+   <label>Callback URL</label><div className="copy"><code>{callbackUrl || 'Loading callback URL…'}</code><button disabled={!callbackUrl} onClick={()=>copy('callback', callbackUrl)}>Copy</button></div>
+   <details><summary>Application details &amp; read scopes</summary><p>Website URL: <a href={status?.setupUrl||origin||undefined}>{status?.setupUrl||origin||'Loading website URL…'}</a></p><p>Description: Private read-only review of EVE character data.</p><p>Add these scopes to the developer application. This list matches your access selection in Step 2, including the exact retained permissions when reviewing a reconnect.</p><pre>{scopes.length?scopeList:statusLoading?'Loading scope list…':'No supported permissions are selected. Review Step 2 or reload connection status.'}</pre><button className="small" disabled={!scopes.length} onClick={()=>copy('scopes', scopeList)}>Copy scope list</button><p>EVE calls the planetary-data scope “manage_planets”; OptiEVE uses it only to read your colonies.</p><p>No Client Secret is needed. Your EVE password is entered only on EVE’s login page.</p></details>
+   {attempt?.state === 'copied' && <p className="notice" role="status">{attempt.field === 'callback' ? 'Callback URL copied.' : 'Scope list copied.'}</p>}
+   {attempt?.state === 'unavailable' && <p className="alert" role="alert">Copy unavailable. Select and copy the {attempt.field === 'callback' ? 'callback URL' : 'scope list'} shown.</p>}
+ </>;
+}
+
 export default function ConnectionPanel(){
  const [origin,setOrigin]=useState('');
  const [status,setStatus]=useState<ConnectionStatus|null>(null),[clientId,setClientId]=useState(''),[corporation,setCorporation]=useState(false),[busy,setBusy]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('');
@@ -67,7 +95,6 @@ export default function ConnectionPanel(){
  function choosePreset(preset:'character'|'all'){if(!status)return;const selection=connectionAccessPreset(status,preset);setReconnectReview(null);setAccessPreset(preset);setCorporation(selection.corporation);setCorporationFeatures(selection.corporationFeatures);setError('');setNotice('');}
  function reconnect(id:number){if(!status)return;try{setReconnectReview(reviewReconnect(status,id));setError('');setNotice('');accessReview.current?.focus();accessReview.current?.scrollIntoView({block:'start'});}catch(e){setError((e as Error).message);}}
  async function disconnect(id:number){setBusy(true);setError('');try{await connectionRequest('disconnect',{characterId:id});setNotice('Character removed and pending sign-ins cancelled. You can also revoke the app on EVE’s Authorized Applications page.');await reload();}catch(e){setError((e as Error).message);if(e instanceof ConnectionResponseError&&e.status===401)void reload();}finally{setBusy(false);}}
- async function copy(value:string){try{await navigator.clipboard.writeText(value);setNotice('Copied.');}catch{setError('Copy unavailable. Select and copy the value shown.');}}
  const context=JSON.stringify(status?.characters??[]),callbackEpoch=navigationRevision;
  const handoffIsCurrent=!handoff||(handoff.context===context&&status?.characters.some(character=>character.characterId===handoff.shortcut.characterId));
  const seed=handoffIsCurrent?handoff:null;
@@ -114,8 +141,7 @@ export default function ConnectionPanel(){
   {tab==='connections'&&<div className="grid"><section className="panel"><div className="section-title"><span className="step">01</span><h2>{status?.configured?'EVE application ready':'Register your EVE application'}</h2></div>
    <p>This one-time setup gives your private connector permission to use EVE’s official sign-in.</p>
    {!status?.configured&&<><a className="button secondary" href="https://developers.eveonline.com/applications" target="_blank" rel="noreferrer">Open EVE Developer Applications ↗</a><ol><li>Create an application named <strong>OptiEVE</strong>.</li><li>Select <strong>Authentication &amp; API Access</strong> if a connection type is requested.</li><li>Use the callback URL below and add the read scopes shown.</li><li>Create the application, then copy its <strong>Client ID</strong> here.</li></ol></>}
-   <label>Callback URL</label><div className="copy"><code>{status?.callbackUrl||(origin?origin+'/eve/callback':'Loading callback URL…')}</code><button disabled={!status?.callbackUrl&&!origin} onClick={()=>copy(status?.callbackUrl||origin+'/eve/callback')}>Copy</button></div>
-   <details><summary>Application details &amp; read scopes</summary><p>Website URL: <a href={status?.setupUrl||origin||undefined}>{status?.setupUrl||origin||'Loading website URL…'}</a></p><p>Description: Private read-only review of EVE character data.</p><p>Add these scopes to the developer application. This list matches your access selection in Step 2, including the exact retained permissions when reviewing a reconnect.</p><pre>{scopes.length?scopes.join('\n'):statusLoading?'Loading scope list…':'No supported permissions are selected. Review Step 2 or reload connection status.'}</pre><button className="small" disabled={!scopes.length} onClick={()=>copy(scopes.join('\n'))}>Copy scope list</button><p>EVE calls the planetary-data scope “manage_planets”; OptiEVE uses it only to read your colonies.</p><p>No Client Secret is needed. Your EVE password is entered only on EVE’s login page.</p></details>
+   <SetupCopyControls status={status} origin={origin} scopes={scopes} statusLoading={statusLoading}/>
    <label htmlFor="clientId">Client ID</label><input id="clientId" value={clientId} onChange={e=>setClientId(e.target.value)} placeholder="Paste the public Client ID" autoComplete="off" spellCheck={false} disabled={busy||statusLoading||!status||!!status?.characters.length}/>
   </section><div><section ref={accessReview} tabIndex={-1} className="panel access-review" aria-labelledby="authorization-heading"><div className="section-title"><span className="step">02</span><h2 id="authorization-heading">{reconnectReview?'Reconnect '+reconnectReview.name:'Add a character or change access'}</h2></div>
    <p>{reconnectReview?'Review the permissions to keep, then choose this character on EVE’s sign-in page.':'Choose the intended character on EVE’s sign-in page. This selection replaces the requested permissions for that character, or adds a new connection.'}</p>
@@ -136,6 +162,6 @@ export default function ConnectionPanel(){
    {!validSelection&&!reconnectReview&&<p className="alert" role="alert">Available permissions changed. Choose an access preset again.</p>}
    <button className="button primary" onClick={connect} disabled={busy||statusLoading||!clientId.trim()||!status||!scopes.length||(!reconnectReview&&!validSelection)}>{busy?'Working…':'Continue to EVE sign-in →'}</button><p className="fine">Data is fetched when requested. Optional private wallet history is off by default and requires explicit enablement and manual capture. This connection cannot place orders, change prices, move assets or spend ISK. EVE caches data, so updates may take time to appear.</p><a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a></section>
    <section className="panel connected"><div className="section-title"><span className="step">03</span><h2>Connected characters</h2></div>{!status?<p>{statusLoading?'Loading connection status…':'Connection status is unavailable.'}</p>:status.characters.length===0?<p className="empty">No EVE characters connected yet.</p>:status.characters.map(c=><div className="character" key={c.characterId}><div><strong>{c.name}</strong><small>Character {c.characterId} · Corporation {c.corporationId}</small>{status.scopes.character.some(scope=>!c.scopes.includes(scope))&&<small>New read features available. Choose an access preset to add them; Reconnect keeps existing permissions.</small>}</div><div className="character-actions"><button className="small" aria-label={'Reconnect '+c.name} disabled={busy||statusLoading} onClick={()=>reconnect(c.characterId)}>Reconnect</button><button className="small" disabled={busy||statusLoading} onClick={()=>disconnect(c.characterId)}>Disconnect</button></div></div>)}<p>In ChatGPT, select <strong>OptiEVE</strong> from your personal plugins. Then ask: “Summarize my market orders and inventory.”</p><a className="text-link" href="https://chatgpt.com/plugins" target="_blank" rel="noreferrer">Open ChatGPT Plugins ↗</a></section></div></div>}
-  <footer>Connected through CCP’s ESI API · Access credentials stay encrypted on the server · <a href="https://developers.eveonline.com/authorized-apps" target="_blank" rel="noreferrer">Manage EVE authorization ↗</a></footer>
+  <footer>Check source and report timestamps when reading freshness and schedules. Connected through CCP’s ESI API · Access credentials stay encrypted on the server · <a href="https://developers.eveonline.com/authorized-apps" target="_blank" rel="noreferrer">Manage EVE authorization ↗</a></footer>
   </main>;
 }

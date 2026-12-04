@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData, readCorporationData } from './eve';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { walletActivityExpiry as analyticsExpiry } from './wallet-analytics';
 import type { ContractRecord, ContractsAnalytics, ContractStatus, ContractType } from './contracts-analytics-types';
 
@@ -78,13 +78,13 @@ function coverage(selection: Selection, pagination: unknown, rows: number): Cont
       pagination.pageLimitReached !== undefined && pagination.pageLimitReached !== pageLimitReached) return invalid();
   return { kind: pages === null ? 'unknown' : page === 1 && pages === 1 ? 'complete_returned_response' : 'partial', page, pages, nextPage, previousPage: page > 1 ? page - 1 : null, pageLimitReached, rows };
 }
-function summarize(selection: Selection, response: unknown, completed: number): ContractsAnalytics {
+function summarize(selection: Selection, response: unknown, now: () => number): ContractsAnalytics {
   if (!record(response) || response.characterId !== selection.characterId || response.dataset !== 'contracts' ||
       selection.entity === 'corporation' && (response.entity !== 'corporation' || !integer(response.corporationId, 1)) ||
       selection.entity === 'character' && (response.entity !== undefined && response.entity !== 'character' || response.corporationId != null) ||
       !Array.isArray(response.data) || response.data.length > 1000) return invalid();
   const retrievedAt = timestamp(response.retrievedAt);
-  if (!retrievedAt || Date.parse(retrievedAt) > completed + 60000) return invalid();
+  if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return invalid();
   const selectedCoverage = coverage(selection, response.pagination, response.data.length);
   const seen = new Set<number>(), statusCounts = statuses.map(status => ({ status, count: 0 })), typeCounts = types.map(type => ({ type, count: 0 }));
   const contracts: ContractRecord[] = response.data.map(row => {
@@ -100,13 +100,14 @@ function summarize(selection: Selection, response: unknown, completed: number): 
     return { contractId: row.contract_id, type: row.type as ContractType, status: row.status as ContractStatus, issuedAt, offerExpiresAt, acceptedAt, daysToComplete: row.days_to_complete as number | null | undefined ?? null };
   }).sort((left, right) => left.offerExpiresAt.localeCompare(right.offerExpiresAt) || left.contractId - right.contractId);
   const outstanding = contracts.filter(row => row.status === 'outstanding');
+  const completed = now();
   const summary = {
     contracts: contracts.length, outstanding: outstanding.length, inProgress: statusCounts.find(row => row.status === 'in_progress')!.count,
     outstandingPastExpiry: outstanding.filter(row => Date.parse(row.offerExpiresAt) <= completed).length,
     outstandingDueWithin24h: outstanding.filter(row => Date.parse(row.offerExpiresAt) > completed && Date.parse(row.offerExpiresAt) <= completed + 86400000).length,
   };
   const cacheExpires = timestamp(analyticsExpiry(response, Date.parse(retrievedAt)));
-  const freshness: ContractsAnalytics['freshness'] = { state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= completed ? 'stale' : 'fresh', retrievedAt, cacheExpires, lastModified: headerDate(response.lastModified) };
+  const freshness: ContractsAnalytics['freshness'] = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires, lastModified: headerDate(response.lastModified) };
   const complete = selectedCoverage.kind === 'complete_returned_response' && freshness.state === 'fresh';
   const message = `${selection.entity === 'character' ? 'Character' : 'Corporation'} contract page ${selection.page}${selectedCoverage.pages === null ? '; page count unknown' : ` of ${selectedCoverage.pages}`}. ` +
     `Counts describe available records in this response; source freshness is ${freshness.state}. Offer expiry and reported contract status remain separate evidence. No history is saved.`;
@@ -119,20 +120,26 @@ export function createContractsAnalyticsReader(dependencies: Dependencies) {
   return async (user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<ContractsAnalytics> => {
     const selection = validateContractsAnalyticsArgs(input), now = dependencies.now ?? Date.now;
     if (typeof user !== 'string' || !user) throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const budget = 55000, deadline = now() + budget, timer = AbortSignal.timeout(budget);
+    const signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
+    const expired = (at = now()) => signal.aborted || at >= deadline;
+    const timedOut = () => blank(selection, now(), 'unavailable', 'The contracts request was cancelled or reached its time limit. Refresh to try again.');
     signal.throwIfAborted();
     let connection: { characterId: number; scopes: string[] } | undefined;
     try { connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selection.characterId); }
-    catch { return blank(selection, now(), 'unavailable', signal.aborted ? 'The contracts request was cancelled or reached its time limit.' : 'Connection status could not be checked. Refresh to try again.'); }
+    catch { return expired() ? timedOut() : blank(selection, now(), 'unavailable', 'Connection status could not be checked. Refresh to try again.'); }
+    if (expired()) return timedOut();
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     if (!connection.scopes.includes(scopes[selection.entity])) return blank(selection, now(), 'needs_permission', 'This character has not granted the required contracts read permission. Review Connections; no extra access is requested automatically.');
     try {
       const args: DatasetArgs = { characterId: selection.characterId, dataset: 'contracts', parameters: { page: selection.page } };
       const read = selection.entity === 'corporation' ? dependencies.corporation : dependencies.character;
       const response = await abortable(() => read(user, args, signal), signal);
-      return summarize(selection, response, now());
+      if (expired()) return timedOut();
+      const result = summarize(selection, response, now);
+      return expired() ? timedOut() : result;
     } catch (error) {
-      if (signal.aborted) return blank(selection, now(), 'unavailable', 'The contracts request was cancelled or reached its time limit. Refresh to try again.');
+      if (expired()) return timedOut();
       if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selection, now(), 'unavailable', 'The connection changed or its authorization expired. Reload connection status before trying again.');
       if (error instanceof EveError && error.status === 403) return blank(selection, now(), 'unavailable', 'EVE denied this contracts read. Check the saved permission and, for corporation access, the character’s current membership and EVE access.');
       if (error instanceof EveError && error.status === 429) return blank(selection, now(), 'unavailable', 'EVE is rate limiting requests. Wait before refreshing; no automatic retry was made.');
@@ -140,4 +147,8 @@ export function createContractsAnalyticsReader(dependencies: Dependencies) {
     }
   };
 }
-export const readContractsAnalytics = createContractsAnalyticsReader({ connections: listConnections, character: readCharacterData, corporation: readCorporationData });
+export const readContractsAnalytics = createContractsAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+  corporation: (user, args, signal) => readCorporationData(user, args, signal, { includeCacheTiming: true }),
+});

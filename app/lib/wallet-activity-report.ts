@@ -1,7 +1,8 @@
 import { readWalletAnalytics } from './wallet-analytics';
 import type { WalletActivityBucket, WalletActivityTotals, WalletAnalytics } from './wallet-analytics-types';
 
-export type WalletActivityReport = Omit<WalletAnalytics, 'categoryDaily'> & {
+export type WalletActivityReport = Omit<WalletAnalytics, 'categoryDaily' | 'coverage'> & {
+  coverage: Omit<WalletAnalytics['coverage'], 'entries' | 'amountEntries' | 'missingAmountEntries'> & { entries: number | null; amountEntries: number | null; missingAmountEntries: number | null };
   dailyLimit: 30;
   /** All distinct UTC dates in the accepted provider page; null when that page is unavailable. */
   dailyTotalDays: number | null;
@@ -19,13 +20,14 @@ function bucket(value: WalletActivityBucket): WalletActivityBucket {
 /** Whitelist an already validated dashboard response without retaining raw rows. */
 export function projectWalletActivityReport(value: WalletAnalytics): WalletActivityReport {
   const coverage = value.coverage, freshness = value.freshness;
+  const accepted = coverage.kind !== 'unavailable';
   return {
     characterId: value.characterId, entity: value.entity, division: value.division, corporationId: value.corporationId,
     generatedAt: value.generatedAt, status: value.status, message: value.message, scope: value.scope,
     coverage: {
       kind: coverage.kind, page: coverage.page, pages: coverage.pages, nextPage: coverage.nextPage, previousPage: coverage.previousPage,
-      pageLimitReached: coverage.pageLimitReached, entries: coverage.entries, amountEntries: coverage.amountEntries,
-      missingAmountEntries: coverage.missingAmountEntries, earliest: coverage.earliest, latest: coverage.latest,
+      pageLimitReached: coverage.pageLimitReached, entries: accepted ? coverage.entries : null, amountEntries: accepted ? coverage.amountEntries : null,
+      missingAmountEntries: accepted ? coverage.missingAmountEntries : null, earliest: coverage.earliest, latest: coverage.latest,
     },
     freshness: { state: freshness.state, retrievedAt: freshness.retrievedAt, cacheExpires: freshness.cacheExpires, lastModified: freshness.lastModified },
     totals: totals(value.totals),

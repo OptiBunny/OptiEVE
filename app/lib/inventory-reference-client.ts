@@ -31,7 +31,12 @@ export function inventoryReferenceResponse(value: unknown, input: InventoryRefer
   if (inventory.summary === null) { if (r.summary !== null || r.types.length || r.coverage.length || r.categories.length || prices.status !== 'not_requested' || prices.returnedTypes !== null || !blank(fresh) || r.status !== inventory.status) throw invalid(); return result; }
   const items = [...inventory.types].sort((a, b) => a.typeId - b.typeId), exclusions = items.map(item => item.categoryId === 9 || item.blueprintCopyRecords > 0 ? 'excluded_blueprint' : item.categoryId === null || item.blueprintCopyUnknownRecords > 0 ? 'excluded_unknown_type' : null), eligible = exclusions.filter(value => value === null).length;
   if (r.summary === null || r.types.length !== items.length || r.coverage.length !== states.length || (eligible === 0) !== (prices.status === 'not_requested')) throw invalid();
-  if (prices.status === 'available') { if (prices.returnedTypes === null || fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > Date.parse(r.generatedAt) + 60000 || fresh.state !== (fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= Date.parse(r.generatedAt) ? 'stale' : 'fresh')) throw invalid(); }
+  if (prices.status === 'available') {
+    if (prices.returnedTypes === null || fresh.retrievedAt === null) throw invalid();
+    const observed = Date.parse(fresh.retrievedAt), at = Date.parse(r.generatedAt);
+    const expected = observed > at || fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= at ? 'stale' : 'fresh';
+    if (observed > at + 60000 || fresh.state !== expected) throw invalid();
+  }
   else if (prices.returnedTypes !== null || !blank(fresh)) throw invalid();
   for (let index = 0; index < items.length; index++) { const item = items[index], row = r.types[index], excluded = exclusions[index];
     if (row.typeId !== item.typeId || excluded !== null && row.state !== excluded || excluded === null && (prices.status === 'available' ? row.state !== 'priced' && row.state !== 'missing_price' : row.state !== 'price_unavailable')) throw invalid();

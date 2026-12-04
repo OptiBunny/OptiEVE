@@ -51,7 +51,7 @@ export default function OverviewPanel({ characters, openConnections, onOpenSecti
     </div>
     <p className="overview-hint">{view === 'personal' ? 'One selected character. Wallet cash and order commitments are separate; this is not a profit or net-worth report.' : 'Corporation-owned activity, separate from your personal holdings. Optional permissions and corporation roles control what is available.'} Data loads only when you ask; no background polling or account history is saved.</p>
     {error && <div className="alert" role="alert">{error}{signedOut && <p><a href="/signin-with-chatgpt?return_to=%2F" target="_top">Sign in with ChatGPT</a></p>}</div>}
-    <div role="status" aria-live="polite" className="overview-state">{busy ? 'Reading the selected datasets from EVE. This can take up to a minute.' : result ? `Overview loaded ${time(result.generatedAt)}.` : 'Choose a workspace, then load your overview.'}</div>
+    <div role="status" aria-live="polite" className="overview-state">{busy ? 'Reading the selected datasets from EVE. This can take up to a minute.' : result ? `Overview as of ${time(result.generatedAt)}.` : 'Choose a workspace, then load your overview.'}</div>
     {result && <>
       <div className="overview-coverage"><strong>{result.view === 'corporation' ? 'Corporation operations' : 'Personal overview'}</strong><span>{result.coverage}</span>{result.corporationId && <span>Corporation {result.corporationId}</span>}</div>
       <div className="overview-cards">{result.sections.map(section => <article className="overview-card" key={section.id}>

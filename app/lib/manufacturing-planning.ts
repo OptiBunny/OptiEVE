@@ -2,7 +2,8 @@ import { EveError, listConnections, readCharacterData, readCorporationData, read
 import { createManufacturingMarketReader } from './manufacturing-market';
 import {
   createManufacturingAssessment, finalizeManufacturingAssessment, manufacturingAssessmentInputSchema,
-  validateManufacturingAssessmentInput, manufacturingAbortable, manufacturingExpiryTime, manufacturingSourceFreshness,
+  requireManufacturingOwner, prepareManufacturingRecipe,
+  validateManufacturingAssessmentInput, manufacturingAbortable, manufacturingExpiryTime, manufacturingSourceFreshness, createManufacturingEvaluationClock,
   type ManufacturingAssessmentInput, type ManufacturingAssessmentDependencies, type ManufacturingPreparedAssessment,
   type ManufacturingAssessment,
 } from './manufacturing-assessment';
@@ -73,7 +74,7 @@ function requestDependencies(deps: ManufacturingAssessmentDependencies, signal: 
     const value = await manufacturingAbortable(() => cache.get(key)!, signal);
     if (fatal) throw fatal; return structuredClone(value);
   };
-  const market = (deps.market ?? createManufacturingMarketReader)();
+  const market = deps.market?.() ?? createManufacturingMarketReader({ now: deps.now });
   // The reader owns a request-scoped order-book cache. Exact repeated quotes
   // also share a snapshot; differing quantities are allocated against that book.
   const marketCache = new Map<string, Promise<unknown>>();
@@ -88,9 +89,9 @@ function requestDependencies(deps: ManufacturingAssessmentDependencies, signal: 
   const wrapped: ManufacturingAssessmentDependencies = {
     ...deps,
     connections: async user => await checked(`connections:${user}`, () => deps.connections(user)) as { characterId: number }[],
-    character: (user, args) => checked(`character:${JSON.stringify(args)}`, () => deps.character(user, args, signal), 'character'),
-    corporation: (user, args) => checked(`corporation:${JSON.stringify(args)}`, () => deps.corporation(user, args, signal), 'corporation'),
-    legacy: async (user, args) => await checked(`legacy:${JSON.stringify(args)}`, () => deps.legacy(user, args, signal), args.entity) as Awaited<ReturnType<typeof readEve>>,
+    character: (user, args) => checked(`character:${JSON.stringify(args)}`, () => deps.character(user, args, signal, { includeCacheTiming: true }), 'character'),
+    corporation: (user, args) => checked(`corporation:${JSON.stringify(args)}`, () => deps.corporation(user, args, signal, { includeCacheTiming: true }), 'corporation'),
+    legacy: async (user, args) => await checked(`legacy:${JSON.stringify(args)}`, () => deps.legacy(user, args, signal, { includeCacheTiming: true }), args.entity) as Awaited<ReturnType<typeof readEve>>,
     market: () => cachedMarket,
   };
   return { deps: wrapped, market: cachedMarket, check: () => { signal.throwIfAborted(); if (fatal) throw fatal; } };
@@ -160,12 +161,12 @@ function allocate(prepared: ManufacturingPreparedAssessment[], assessments: Manu
   return { requirements, allocatedMaterials, copyRuns };
 }
 type QuoteSet = { purchase: Map<number, Depth | null>; held: Map<number, Depth | null>; output: Map<number, Depth | null> };
-function depthAt(quote: Depth | null | undefined, quantity: number, input: ManufacturingPlanningInput, assessments: ManufacturingAssessment[], at: number): Depth | null {
+function depthAt(quote: Depth | null | undefined, quantity: number, input: ManufacturingPlanningInput, assessments: ManufacturingAssessment[], at: number, latestObservedAt: number): Depth | null {
   if (!quote) return null;
   const result = structuredClone(quote), validUntil = manufacturingExpiryTime(result.validUntil);
-  result.sourceFreshness = manufacturingSourceFreshness(result.sources, at);
+  result.sourceFreshness = manufacturingSourceFreshness(result.sources, at, latestObservedAt);
   result.exclusionsVerified &&= assessments.every(item => item.ownOrdersComplete);
-  result.estimateReady &&= result.typeId > 0 && result.quantity === quantity && result.stationId === input.context.marketStationId && result.regionId === input.context.marketRegionId && result.sourceFreshness === 'fresh' && validUntil !== null && validUntil > at && result.exclusionsVerified && assessments.every(item => item.currentRecipeVerified);
+  result.estimateReady &&= result.typeId > 0 && result.quantity === quantity && result.stationId === input.context.marketStationId && result.regionId === input.context.marketRegionId && result.sourceFreshness === 'fresh' && validUntil !== null && validUntil > latestObservedAt && result.exclusionsVerified && assessments.every(item => item.currentRecipeVerified);
   return result;
 }
 function usable(quote: Depth | null, typeId: number, quantity: number, side: 'buy_materials' | 'sell_output') {
@@ -199,14 +200,20 @@ function splitDepth(quote: Depth | null, requests: number[], side: 'buy_material
 export function createManufacturingPlanning(deps: ManufacturingAssessmentDependencies) {
   async function execute(user: string, raw: unknown, combined: boolean, options: { signal?: AbortSignal } = {}) {
     const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
-    signal.throwIfAborted(); const input = validateManufacturingPlanningInput(raw), now = deps.now ?? Date.now;
+    signal.throwIfAborted(); const input = validateManufacturingPlanningInput(raw), clock = createManufacturingEvaluationClock(deps.now), now = clock.now;
     if (!user) throw new EveError('Sign in to the private connector first.', 401);
-    const request = requestDependencies(deps, signal), prepared: ManufacturingPreparedAssessment[] = [];
-    const assess = createManufacturingAssessment({ ...request.deps, onPrepared: item => prepared.push(item) });
+    const request = requestDependencies({ ...deps, now }, signal), prepared: ManufacturingPreparedAssessment[] = [];
+    await requireManufacturingOwner(request.deps, user, input.context.characterId, signal);
+    const preparedRecipes = new Map<number, ReturnType<typeof prepareManufacturingRecipe>>();
+    for (const { blueprintTypeId } of input.jobs) {
+      if (!preparedRecipes.has(blueprintTypeId)) preparedRecipes.set(blueprintTypeId, prepareManufacturingRecipe(blueprintTypeId, deps.catalog));
+    }
+    const assess = createManufacturingAssessment({ ...request.deps, preparedRecipes, onPrepared: item => prepared.push(item) }, clock);
+    const finalize = (item: ManufacturingPreparedAssessment, at: number) => finalizeManufacturingAssessment(item, at, clock.latestObservedAt);
     for (const job of input.jobs) { const fields = Object.fromEntries(Object.entries(job).filter(([key]) => key !== 'key')); await assess(user, { ...input.context, ...fields }, { signal }); request.check(); assertBounds(prepared); }
     if (prepared.length !== input.jobs.length) throw new EveError('The manufacturing evidence could not be prepared completely.', 502);
     if (!combined) {
-      const completedAt = now(), assessments = prepared.map(item => finalizeManufacturingAssessment(item, completedAt)); request.check();
+      const completedAt = now(), assessments = prepared.map(item => finalize(item, completedAt)); request.check();
       const alternatives = assessments.map((assessment, index) => ({ key: input.jobs[index].key, assessment, rank: null as number | null }));
       const ranked = alternatives.filter(item => item.assessment.currentRecipeVerified && item.assessment.estimate.eligibility.readiness === 'conditional' && item.assessment.estimate.instantSale.complete && cents(item.assessment.estimate.instantSale.economicProfitISK) !== null)
         .sort((a, b) => { const left = cents(a.assessment.estimate.instantSale.economicProfitISK)!, right = cents(b.assessment.estimate.instantSale.economicProfitISK)!; return left === right ? 0 : left > right ? -1 : 1; });
@@ -215,7 +222,8 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
         rankingBasis: 'Descending modeled instant-sale economic profit for complete, conditional individual alternatives. Negative values remain losses. Unconfirmed or blocked alternatives are unranked.',
         conditions: ['Alternatives independently reuse the selected stock, wallet, copy runs and current book. This comparison never establishes joint affordability or reserves market fills.', 'Estimates compare selected batch sizes, not profit per hour, execution probability or future prices.'] };
     }
-    let assessments = prepared.map(item => finalizeManufacturingAssessment(item, now()));
+    const allocationAt = now();
+    let assessments = prepared.map(item => finalize(item, allocationAt));
     const allocation = allocate(prepared, assessments), outputs = new Map<number, { typeId: number; name: string; quantity: number }>();
     for (const assessment of assessments) { const product = assessment.estimate.requirements.product, existing = outputs.get(product.typeId); outputs.set(product.typeId, { ...product, quantity: addQuantity(existing?.quantity ?? 0, product.quantity) }); }
     const excluded = [...new Set(prepared.flatMap(item => item.ownOrderIds))];
@@ -232,7 +240,7 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
     request.check();
     // Every private and public decision is rechecked at this one boundary,
     // including evidence used by the first job before the last quote finished.
-    const completedAt = now(); assessments = prepared.map(item => finalizeManufacturingAssessment(item, completedAt));
+    const completedAt = now(); assessments = prepared.map(item => finalize(item, completedAt));
     const finalAllocation = allocate(prepared, assessments), jointPrepared = structuredClone(prepared);
     for (let i = 0; i < jointPrepared.length; i++) {
       // Each job must use the reconciled blueprint evidence and its share of
@@ -244,8 +252,8 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
       jointPrepared[i].output = null;
     }
     const shoppingList = [...finalAllocation.requirements.values()].map(row => {
-      const purchase = row.missingQuantity === null ? null : depthAt(quotes.purchase.get(row.typeId), row.missingQuantity, input, assessments, completedAt);
-      const held = row.ownedAllocatedQuantity === null ? null : depthAt(quotes.held.get(row.typeId), row.ownedAllocatedQuantity, input, assessments, completedAt);
+      const purchase = row.missingQuantity === null ? null : depthAt(quotes.purchase.get(row.typeId), row.missingQuantity, input, assessments, completedAt, clock.latestObservedAt);
+      const held = row.ownedAllocatedQuantity === null ? null : depthAt(quotes.held.get(row.typeId), row.ownedAllocatedQuantity, input, assessments, completedAt, clock.latestObservedAt);
       const amounts = finalAllocation.allocatedMaterials.map(rows => rows.find(item => item.typeId === row.typeId));
       const purchases = splitDepth(purchase, amounts.map(item => item?.missingQuantity ?? 0), 'buy_materials');
       const opportunity = splitDepth(held, amounts.map(item => item?.ownedAllocatedQuantity ?? 0), 'sell_output');
@@ -254,14 +262,14 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
       return { ...row, purchaseISK: row.missingQuantity === 0 ? '0.00' : ready ? purchase!.grossISK : null, coverage: (ready ? 'complete' : purchase?.coverage === 'partial' ? 'partial' : 'unknown') as Coverage };
     });
     const outputRows = [...outputs.values()].map(row => {
-      const output = depthAt(quotes.output.get(row.typeId), row.quantity, input, assessments, completedAt);
+      const output = depthAt(quotes.output.get(row.typeId), row.quantity, input, assessments, completedAt, clock.latestObservedAt);
       const quantities = assessments.map(item => item.estimate.requirements.product.typeId === row.typeId ? item.estimate.requirements.product.quantity : 0);
       const split = splitDepth(output, quantities, 'sell_output');
       for (let i = 0; i < jointPrepared.length; i++) if (quantities[i]) jointPrepared[i].output = split[i];
       const ready = usable(output, row.typeId, row.quantity, 'sell_output') && split.every((item, i) => quantities[i] === 0 || item !== null);
       return { ...row, grossRevenueISK: ready ? output!.grossISK : null, coverage: (ready ? 'complete' : output?.coverage === 'partial' ? 'partial' : 'unknown') as Coverage };
     });
-    const joint = jointPrepared.map(item => finalizeManufacturingAssessment(item, completedAt));
+    const joint = jointPrepared.map(item => finalize(item, completedAt));
     const jobs = joint.map((assessment, i) => ({ key: input.jobs[i].key, assessment, allocatedMaterials: finalAllocation.allocatedMaterials[i], copyRunsAllocated: finalAllocation.copyRuns[i].allocated, copyRuns: finalAllocation.copyRuns[i] }));
     const wallets = assessments.map(item => item.estimate.eligibility.wallet.availableISK), wallet = wallets.every(value => value === wallets[0]) ? cents(wallets[0]) : null;
     const materialCash = sum(shoppingList.map(row => cents(row.purchaseISK)));

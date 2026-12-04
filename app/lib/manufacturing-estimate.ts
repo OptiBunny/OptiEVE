@@ -105,12 +105,16 @@ export const manufacturingPlanSchema = {
   },
 } as const;
 
+export const unlistedManufacturingMaterials = 'The pinned recipe lists no manufacturing materials. OptiEVE needs at least one listed material to estimate this job. Check the in-game Industry preview or choose another blueprint.';
+
 export class ManufacturingInputError extends Error {
   readonly status = 400;
   constructor(message: string) { super(message); this.name = 'ManufacturingInputError'; }
 }
 
-const SCALE = 10n ** 18n;
+// The public price reader returns at most 64 characters, including the leading '0.'.
+const SCALE_DIGITS = 62;
+const SCALE = 10n ** BigInt(SCALE_DIGITS);
 const CENT = SCALE / 100n;
 const MAX_QUANTITY = 1_000_000_000_000;
 const decimalPattern = new RegExp(DECIMAL_PATTERN);
@@ -120,10 +124,17 @@ function integer(value: unknown, min: number, max: number, label: string): numbe
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) fail(`Invalid ${label}.`);
   return value as number;
 }
+function scaledDecimal(value: string): bigint {
+  const [whole, fraction = ''] = value.split('.');
+  return BigInt(whole) * SCALE + BigInt(fraction.padEnd(SCALE_DIGITS, '0'));
+}
+function industryDecimal(value: unknown, label: string): bigint {
+  if (typeof value !== 'string' || value.length > 64 || !/^(0|[1-9]\d{0,15})(\.\d{1,62})?$/.test(value)) fail(`Invalid ${label}.`);
+  return scaledDecimal(value as string);
+}
 function decimal(value: unknown, label: string): bigint {
   if (typeof value !== 'string' || value.length > 35 || !decimalPattern.test(value)) fail(`Invalid ${label}; use a nonnegative decimal string with at most 18 decimal places.`);
-  const [whole, fraction = ''] = (value as string).split('.');
-  return BigInt(whole) * SCALE + BigInt(fraction.padEnd(18, '0'));
+  return scaledDecimal(value as string);
 }
 function rate(value: unknown, label: string, positive = false): bigint {
   const parsed = decimal(value, label);
@@ -212,7 +223,7 @@ function validateRecipe(recipe: ManufacturingRecipe) {
   integer(recipe.maxProductionLimit, 1, MAX_QUANTITY, 'blueprint copy limit metadata');
   for (const [key, rows] of [['materials', recipe.materials], ['products', recipe.products]] as const) {
     const seen = new Set<number>();
-    if (!array(rows, 1000, `recipe ${key}`).length) fail(`Recipe ${key} must not be empty.`);
+    if (!array(rows, 1000, `recipe ${key}`).length) fail(key === 'materials' ? unlistedManufacturingMaterials : 'Recipe products must not be empty.');
     for (const row of rows) {
       if (!row || typeof row !== 'object') fail(`Invalid recipe ${key}.`);
       uniqueId(seen, row.typeId, `recipe ${key} type`); integer(row.quantity, 1, MAX_QUANTITY, `recipe ${key} quantity`);
@@ -224,7 +235,7 @@ function validateRecipe(recipe: ManufacturingRecipe) {
   array(recipe.skills, 100, 'recipe skills');
   for (const skill of recipe.skills) {
     if (!skill || typeof skill !== 'object') fail('Invalid recipe skill.');
-    uniqueId(seen, skill.typeId, 'recipe skill type'); integer(skill.level, 1, 5, 'recipe skill level');
+    uniqueId(seen, skill.typeId, 'recipe skill type'); integer(skill.level, 0, 5, 'recipe skill level');
     if (typeof skill.name !== 'string' || skill.name.length > 300) fail('Invalid recipe skill name.');
   }
 }
@@ -318,12 +329,13 @@ export function estimateManufacturing(recipe: ManufacturingRecipe, input: Manufa
     let eivScaled: bigint | null = null, costIndex: bigint | null = null;
     if (!evidence.industry?.ready) missing('Fresh adjusted prices and the selected manufacturing system cost index are unavailable.');
     else {
-      costIndex = evidence.industry.costIndex === null ? missing('Manufacturing system cost index is unknown.') : rate(evidence.industry.costIndex, 'manufacturing system cost index');
+      costIndex = evidence.industry.costIndex === null ? missing('Manufacturing system cost index is unknown.') : industryDecimal(evidence.industry.costIndex, 'manufacturing system cost index');
+      if (costIndex !== null && costIndex > SCALE) fail('Invalid manufacturing system cost index.');
       array(evidence.industry.adjustedPrices, 1000, 'adjusted prices');
       const adjusted = new Map<number, bigint | null>();
       for (const price of evidence.industry.adjustedPrices) {
         if (!price || !materialIds.has(price.typeId) || adjusted.has(price.typeId)) fail('Invalid or duplicate adjusted material price.');
-        adjusted.set(price.typeId, price.adjustedPriceISK === null ? null : decimal(price.adjustedPriceISK, 'adjusted material price'));
+        adjusted.set(price.typeId, price.adjustedPriceISK === null ? null : industryDecimal(price.adjustedPriceISK, 'adjusted material price'));
       }
       eivScaled = 0n;
       for (const material of recipe.materials) {
@@ -385,7 +397,8 @@ export function estimateManufacturing(recipe: ManufacturingRecipe, input: Manufa
   }
   const skills = recipe.skills.map(skill => {
     const activeLevel = skillLevels.get(skill.typeId) ?? (evidence.skills?.complete ? 0 : null);
-    return { typeId: skill.typeId, name: skill.name, requiredLevel: skill.level, activeLevel, status: activeLevel === null ? 'unknown' : activeLevel >= skill.level ? 'met' : 'missing' };
+    const status = (activeLevel ?? 0) >= skill.level ? 'met' : activeLevel === null ? 'unknown' : 'missing';
+    return { typeId: skill.typeId, name: skill.name, requiredLevel: skill.level, activeLevel, status };
   });
   const skillStatus = skills.some(skill => skill.status === 'missing') ? 'missing' : skills.some(skill => skill.status === 'unknown') ? 'unknown' : 'met';
   const blueprintStatus = plan.blueprint.kind === 'copy' && plan.blueprint.remainingRuns !== undefined && plan.blueprint.remainingRuns < plan.runs ? 'insufficient_copy_runs'

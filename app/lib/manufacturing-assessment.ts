@@ -2,7 +2,7 @@ import { EveError, listConnections, readCharacterData, readCorporationData, read
 import { lookupManufacturingRecipes, readManufacturingCatalogStatus } from './manufacturing-catalog';
 import { createManufacturingMarketReader } from './manufacturing-market';
 import { projectManufacturingStock } from './manufacturing-stock';
-import { estimateManufacturing, manufacturingRequirements, manufacturingPlanSchema, validateManufacturingPlan, type ManufacturingPlan, type ManufacturingEvidence, type ManufacturingRecipe } from './manufacturing-estimate';
+import { estimateManufacturing, manufacturingRequirements, manufacturingPlanSchema, unlistedManufacturingMaterials, validateManufacturingPlan, type ManufacturingPlan, type ManufacturingEvidence, type ManufacturingRecipe } from './manufacturing-estimate';
 
 const id = { type: 'integer', minimum: 1 };
 const division = { type: 'integer', minimum: 1, maximum: 7 };
@@ -31,10 +31,11 @@ export type ManufacturingAssessmentInput = {
 export type ManufacturingReadInput = { characterId: number; dataset: string; parameters?: Record<string, unknown> };
 export type ManufacturingAssessmentDependencies = {
   connections: (user: string) => Promise<{ characterId: number }[]>;
-  character: (user: string, input: ManufacturingReadInput, signal?: AbortSignal) => Promise<unknown>;
-  corporation: (user: string, input: ManufacturingReadInput, signal?: AbortSignal) => Promise<unknown>;
+  character: (user: string, input: ManufacturingReadInput, signal?: AbortSignal, options?: { includeCacheTiming?: boolean }) => Promise<unknown>;
+  corporation: (user: string, input: ManufacturingReadInput, signal?: AbortSignal, options?: { includeCacheTiming?: boolean }) => Promise<unknown>;
   legacy: typeof readEve;
   catalog?: typeof lookupManufacturingRecipes; catalogStatus?: typeof readManufacturingCatalogStatus;
+  preparedRecipes?: ReadonlyMap<number, ReturnType<typeof prepareManufacturingRecipe>>;
   market?: typeof createManufacturingMarketReader; now?: () => number;
   /** Server-only capture for a request-scoped batch; never an input field. */
   onPrepared?: (prepared: ManufacturingPreparedAssessment) => void;
@@ -103,19 +104,42 @@ export function manufacturingPrivateExpiry(value: Record<string, unknown>, recei
   const age = value.cacheAge == null ? 0 : typeof value.cacheAge === 'string' && /^\d+$/.test(value.cacheAge) ? Number(value.cacheAge) : NaN;
   const maxAgeDirective = directives.map(directive => /^\s*max-age(?=\s*(?:=|$))([\s\S]*)$/i.exec(directive)).find(Boolean);
   const match = maxAgeDirective && /^=(\d+)\s*$/.exec(maxAgeDirective[1]), maxAge = match ? Number(match[1]) : null;
-  const cached = maxAge !== null && integer(maxAge, 0, 604800) && integer(age, 0, 604800) && date !== null && date <= received + 60000 ? Math.min(date + maxAge * 1000, received + (maxAge - age) * 1000) : null;
-  let expiry = expires === null ? cached : cached === null ? expires : Math.min(expires, cached);
+  let sent = received, headersAt = received;
+  if (value.cacheTiming !== undefined) {
+    const timing = value.cacheTiming;
+    if (!record(timing) || !integer(timing.requestedAt) || !integer(timing.receivedAt) ||
+        timing.requestedAt > timing.receivedAt || timing.receivedAt > received) return null;
+    sent = timing.requestedAt;
+    headersAt = timing.receivedAt;
+  }
+  const cached = maxAge !== null && integer(maxAge, 0, 604800) && integer(age, 0, 604800) && date !== null && date <= headersAt + 60000 ? Math.min(date + maxAge * 1000, sent + (maxAge - age) * 1000) : null;
+  const expiresDeadline = expires === null ? null : Math.min(expires, sent + (expires - (date ?? headersAt)) - age * 1000);
+  let expiry = expiresDeadline === null ? cached : cached === null ? expiresDeadline : Math.min(expiresDeadline, cached);
   if (directives.some(directive => /^\s*(?:no-cache|no-store)\s*$/i.test(directive))) expiry = received;
   else if (!integer(age, 0, 604800) || maxAgeDirective && cached === null) expiry = null;
   const normalized = expiry === null ? null : new Date(expiry).toISOString();
   return normalized?.length === 24 ? normalized : null;
 }
-export function manufacturingSourceFreshness(sources: unknown, at: number): 'fresh' | 'stale' | 'unknown' {
+// Keep the reporting clock and the latest observed expiry boundary separate during one assessment or batch.
+export function createManufacturingEvaluationClock(read: () => number = Date.now) {
+  let latestObservedAt = -Infinity;
+  return {
+    now() {
+      const at = read();
+      latestObservedAt = Math.max(latestObservedAt, at);
+      return at;
+    },
+    get latestObservedAt() { return latestObservedAt; },
+  };
+}
+export function manufacturingSourceFreshness(sources: unknown, at: number, latestObservedAt = at): 'fresh' | 'stale' | 'unknown' {
   if (!Array.isArray(sources) || sources.length === 0) return 'unknown';
   let unknown = false;
   for (const source of sources) {
     const expiry = record(source) ? manufacturingExpiryTime(source.cacheExpires) : null;
-    if (expiry === null) unknown = true; else if (expiry <= at) return 'stale';
+    const observed = record(source) ? manufacturingExpiryTime(source.retrievedAt ?? source.checkedAt) : null;
+    if (observed === null || observed > at || expiry === null) unknown = true;
+    else if (expiry <= latestObservedAt) return 'stale';
   }
   return unknown ? 'unknown' : 'fresh';
 }
@@ -142,44 +166,45 @@ export type ManufacturingPreparedAssessment = {
 };
 
 /** Revalidate immutable, server-derived evidence at a caller's shared completion instant. */
-export function finalizeManufacturingAssessment(prepared: ManufacturingPreparedAssessment, completedAt: number) {
+export function finalizeManufacturingAssessment(prepared: ManufacturingPreparedAssessment, completedAt: number, latestObservedAt = completedAt) {
   const snapshot = structuredClone(prepared);
   const { args, recipe, plan, materials, output, industry, privateSources, industrySources, catalogStatus, catalogProvenance, liquidity, stationGeography, issues } = snapshot;
   let { skills, walletISK, exclusionsVerified, stockComplete, stockByDivision, structureVerified } = snapshot;
-  const privateFresh = (entity: string, dataset: string, at: number) => manufacturingSourceFreshness(privateSources.filter(source => source.entity === entity && source.dataset === dataset), at) === 'fresh';
+  const freshness = (sources: unknown) => manufacturingSourceFreshness(sources, completedAt, latestObservedAt);
+  const privateFresh = (entity: string, dataset: string) => freshness(privateSources.filter(source => source.entity === entity && source.dataset === dataset)) === 'fresh';
   // Every decision uses the same completion-time freshness boundary. Earlier
   // reads may expire while later pages, books or the catalog are in flight.
-  for (const source of privateSources) source.freshness = manufacturingSourceFreshness([source], completedAt);
+  for (const source of privateSources) source.freshness = freshness([source]);
   for (const source of privateSources) if (source.freshness !== 'fresh') issues.push(`${source.entity} ${source.dataset}: freshness is ${source.freshness} at completion; it cannot establish current eligibility, stock or funding.`);
-  if (!privateFresh(args.resourceEntity, args.resourceEntity === 'corporation' ? 'wallet_balances' : 'wallet_balance', completedAt)) walletISK = null;
-  if (!privateFresh('character', 'skills', completedAt)) skills = null;
-  if (args.blueprintSource === 'owned' && !privateFresh(args.resourceEntity, 'blueprints', completedAt)) plan.blueprint.accessConfirmed = false;
-  if (args.manufacturingStructureId !== undefined && !privateFresh('character', 'structure', completedAt)) structureVerified = false;
+  if (!privateFresh(args.resourceEntity, args.resourceEntity === 'corporation' ? 'wallet_balances' : 'wallet_balance')) walletISK = null;
+  if (!privateFresh('character', 'skills')) skills = null;
+  if (args.blueprintSource === 'owned' && !privateFresh(args.resourceEntity, 'blueprints')) plan.blueprint = { kind: 'unknown', accessConfirmed: false };
+  if (args.manufacturingStructureId !== undefined && !privateFresh('character', 'structure')) structureVerified = false;
   const depths = [...materials.flatMap(material => [material.purchaseAll, material.purchaseMissing, material.sellOwned]), output];
   // Location evidence remains independent of fillability and own-order review.
   // Retain its original provenance and recheck expiry; never carry a bare true
   // flag from an earlier assessment or accept location proof from the caller.
-  const marketStationVerified = stationGeography.some(location => location.stationId === args.marketStationId && location.regionId === args.marketRegionId && manufacturingSourceFreshness(location.sources, completedAt) === 'fresh');
+  const marketStationVerified = stationGeography.some(location => location.stationId === args.marketStationId && location.regionId === args.marketRegionId && freshness(location.sources) === 'fresh');
   if (args.useOwnedMaterials && !marketStationVerified) {
     stockComplete = false;
     issues.push('Public market-station geography was not freshly verified; stock at an unverified facility cannot establish affordability.');
   }
-  if (args.useOwnedMaterials && (!privateFresh(args.resourceEntity, 'assets', completedAt) || args.stockLocationIds!.some(location => location !== args.marketStationId) && args.manufacturingStructureId !== undefined && !structureVerified)) stockComplete = false;
+  if (args.useOwnedMaterials && (!privateFresh(args.resourceEntity, 'assets') || args.stockLocationIds!.some(location => location !== args.marketStationId) && args.manufacturingStructureId !== undefined && !structureVerified)) stockComplete = false;
   if (!stockComplete) { stockByDivision = {}; for (const material of materials) { material.ownedQuantity = null; material.purchaseMissing = null; material.sellOwned = null; } }
-  exclusionsVerified &&= privateFresh('character', 'orders', completedAt) && (args.resourceEntity !== 'corporation' || privateFresh('corporation', 'orders', completedAt));
-  const catalogCurrent = catalogStatus.status === 'current' && manufacturingSourceFreshness([catalogStatus], completedAt) === 'fresh';
+  exclusionsVerified &&= privateFresh('character', 'orders') && (args.resourceEntity !== 'corporation' || privateFresh('corporation', 'orders'));
+  const catalogCurrent = catalogStatus.status === 'current' && freshness([catalogStatus]) === 'fresh';
   if (!catalogCurrent) {
     issues.push('The official recipe catalog is outdated or its freshness is unverified. All manufacturing decisions remain conditional until the catalog is current.');
     plan.blueprint.accessConfirmed = false; walletISK = null;
   }
   for (const depth of depths) if (depth) {
-    depth.sourceFreshness = manufacturingSourceFreshness((depth as unknown as { sources?: unknown }).sources, completedAt);
+    depth.sourceFreshness = freshness((depth as unknown as { sources?: unknown }).sources);
     depth.exclusionsVerified &&= exclusionsVerified;
     const validUntil = manufacturingExpiryTime((depth as unknown as { validUntil?: unknown }).validUntil);
-    depth.estimateReady &&= depth.stationId === args.marketStationId && depth.regionId === args.marketRegionId && depth.sourceFreshness === 'fresh' && validUntil !== null && validUntil > completedAt && exclusionsVerified && catalogCurrent;
+    depth.estimateReady &&= depth.stationId === args.marketStationId && depth.regionId === args.marketRegionId && depth.sourceFreshness === 'fresh' && validUntil !== null && validUntil > latestObservedAt && exclusionsVerified && catalogCurrent;
   }
-  if (industry) industry.ready &&= manufacturingSourceFreshness(industrySources, completedAt) === 'fresh' && catalogCurrent;
-  if (record(liquidity)) liquidity.sourceFreshness = manufacturingSourceFreshness(liquidity.sources, completedAt);
+  if (industry) industry.ready &&= freshness(industrySources) === 'fresh' && catalogCurrent;
+  if (record(liquidity)) liquidity.sourceFreshness = freshness(liquidity.sources);
   const estimate = estimateManufacturing(recipe, plan, { materials, output, walletISK, skills, industry });
   return {
     generatedAt: new Date(completedAt).toISOString(), currentRecipeVerified: catalogCurrent, resourceEntity: args.resourceEntity, selectedWalletDivision: args.walletDivision ?? null,
@@ -195,27 +220,38 @@ export function finalizeManufacturingAssessment(prepared: ManufacturingPreparedA
 }
 export type ManufacturingAssessment = ReturnType<typeof finalizeManufacturingAssessment>;
 
+export async function requireManufacturingOwner(deps: ManufacturingAssessmentDependencies, user: string, characterId: number, signal: AbortSignal) {
+  const connections = await manufacturingAbortable(() => deps.connections(user), signal);
+  if (!connections.some(connection => connection.characterId === characterId)) throw new EveError('Choose an owned connected manufacturing character.', 404);
+}
+
+export function prepareManufacturingRecipe(blueprintTypeId: number, lookup = lookupManufacturingRecipes) {
+  const catalog = lookup({ blueprintTypeId });
+  const recipe = catalog.recipes[0];
+  if (!recipe || recipe.products.length !== 1 || recipe.materials.length > 12) throw new EveError('This assessment supports one published manufacturing product and at most 12 material types. Select another recipe or inspect its official catalog data.');
+  if (recipe.materials.length === 0) throw new EveError(unlistedManufacturingMaterials);
+  return { recipe, provenance: catalog.provenance };
+}
+
 /** One owner-scoped, bounded, memory-only assessment. No client supplied prices,
  * balances, stock quantities or skill claims become authoritative evidence. */
-export function createManufacturingAssessment(deps: ManufacturingAssessmentDependencies) {
+export function createManufacturingAssessment(deps: ManufacturingAssessmentDependencies, sharedClock?: ReturnType<typeof createManufacturingEvaluationClock>) {
   return async (user: string, raw: unknown, options: { signal?: AbortSignal } = {}) => {
-    const args = validateManufacturingAssessmentInput(raw), now = deps.now ?? Date.now;
+    const args = validateManufacturingAssessmentInput(raw), clock = sharedClock ?? createManufacturingEvaluationClock(deps.now), now = clock.now;
     if (!user) throw new EveError('Sign in to the private connector first.', 401);
     const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
-    if (!(await manufacturingAbortable(() => deps.connections(user), signal)).some(c => c.characterId === args.characterId)) throw new EveError('Choose an owned connected manufacturing character.', 404);
-    const catalog = (deps.catalog ?? lookupManufacturingRecipes)({ blueprintTypeId: args.blueprintTypeId });
-    const recipe = catalog.recipes[0];
-    if (!recipe || recipe.products.length !== 1 || recipe.materials.length > 12) throw new EveError('This assessment supports one published manufacturing product and at most 12 material types. Select another recipe or inspect its official catalog data.');
+    await requireManufacturingOwner(deps, user, args.characterId, signal);
+    const { recipe, provenance } = deps.preparedRecipes?.get(args.blueprintTypeId) ?? prepareManufacturingRecipe(args.blueprintTypeId, deps.catalog);
     const plan: ManufacturingPlan = structuredClone(args.plan), issues: string[] = [], privateSources: Source[] = [];
-    const market = (deps.market ?? createManufacturingMarketReader)();
+    const market = deps.market?.() ?? createManufacturingMarketReader({ now });
     let corporationId: number | null = null;
-    const privateFresh = (entity: string, dataset: string, at = now()) => manufacturingSourceFreshness(privateSources.filter(source => source.entity === entity && source.dataset === dataset), at) === 'fresh';
+    const privateFresh = (entity: string, dataset: string, at = now()) => manufacturingSourceFreshness(privateSources.filter(source => source.entity === entity && source.dataset === dataset), at, clock.latestObservedAt) === 'fresh';
     async function read(entity: 'character' | 'corporation', dataset: string, page?: number, legacy = false, parameters?: Record<string, unknown>): Promise<Record<string, unknown> | null> {
       signal.throwIfAborted();
       let value: unknown;
       try {
-        value = await manufacturingAbortable(() => legacy ? deps.legacy(user, { characterId: args.characterId, entity, dataset: 'orders', ...(entity === 'corporation' ? { page: page ?? 1 } : {}) }, signal)
-          : deps[entity](user, { characterId: args.characterId, dataset, ...(parameters ? { parameters } : page === undefined ? {} : { parameters: { page } }) }, signal), signal);
+        value = await manufacturingAbortable(() => legacy ? deps.legacy(user, { characterId: args.characterId, entity, dataset: 'orders', ...(entity === 'corporation' ? { page: page ?? 1 } : {}) }, signal, { includeCacheTiming: true })
+          : deps[entity](user, { characterId: args.characterId, dataset, ...(parameters ? { parameters } : page === undefined ? {} : { parameters: { page } }) }, signal, { includeCacheTiming: true }), signal);
       } catch { signal.throwIfAborted(); issues.push(`${entity} ${dataset}: unavailable; no missing value was assumed.`); return null; }
       signal.throwIfAborted();
       if (!record(value) || value.characterId !== args.characterId || value.dataset !== dataset || (value.entity !== undefined && value.entity !== entity) || typeof value.retrievedAt !== 'string' || manufacturingExpiryTime(value.retrievedAt) === null || Date.parse(value.retrievedAt) > now() + 60000) throw new EveError('Private manufacturing data failed its ownership or response checks.', 502);
@@ -325,9 +361,10 @@ export function createManufacturingAssessment(deps: ManufacturingAssessmentDepen
     const stationGeography = [...materials.flatMap(material => [material.purchaseAll, material.purchaseMissing, material.sellOwned]), output]
       .filter(depth => depth !== null && depth.stationId === args.marketStationId && depth.regionId === args.marketRegionId)
       .map(depth => ({ stationId: depth!.stationId, regionId: depth!.regionId, sources: (depth as unknown as { sources?: unknown }).sources ?? null }));
-    const prepared: ManufacturingPreparedAssessment = { args, recipe, plan, materials, output, skills, industry, walletISK, privateSources, industrySources, catalogStatus, catalogProvenance: catalog.provenance, liquidity, exclusionsVerified, ownOrderIds: [...excluded], stationGeography, stockComplete, stockByDivision, structureVerified, issues };
+    const prepared: ManufacturingPreparedAssessment = { args, recipe, plan, materials, output, skills, industry, walletISK, privateSources, industrySources, catalogStatus, catalogProvenance: provenance, liquidity, exclusionsVerified, ownOrderIds: [...excluded], stationGeography, stockComplete, stockByDivision, structureVerified, issues };
     deps.onPrepared?.(structuredClone(prepared));
-    return finalizeManufacturingAssessment(prepared, now());
+    const completedAt = now();
+    return finalizeManufacturingAssessment(prepared, completedAt, clock.latestObservedAt);
   };
 }
 export const assessManufacturing = createManufacturingAssessment({ connections: listConnections, character: readCharacterData, corporation: readCorporationData, legacy: readEve });

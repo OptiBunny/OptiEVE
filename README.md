@@ -155,6 +155,8 @@ The public catalog is a derived snapshot of [CCP's official SDE](https://develop
 
 ## Operations overviews
 
+Read deadlines, cache freshness and schedule comparisons use the time the server can observe. On hosted Cloudflare Workers the clock advances after I/O and stays fixed while JavaScript processes returned rows. The 55-second read budget is checked before starting additional reads and when accepting their results. Local processing and delivery can finish later than the report timestamp. [Cloudflare timing behavior](https://developers.cloudflare.com/workers/runtime-apis/performance/)
+
 **Open orders** shows one personal response or one corporation page, with order-side counts and exact remaining buy-bid and sell-asking values. Each value multiplies the received unit-price representation by reported remaining units and sums each side separately without cent rounding. Personal results exclude corporation-placed orders; an omitted optional buy flag means Sell. These quoted values are not cash, escrow, proceeds, market valuation, profit or guaranteed fills, and prior provider/JSON precision cannot be recovered. Quantities stay separate by item type and side. Item labels use the pinned public catalog; issuer identities, locations and private names are omitted.
 
 The value charts independently rank the top twelve buy and sell item types, while 100-row tables keep every returned type and order reachable. Type/side and reported-expiry date/window controls filter only the detail table. Five fixed-clock windows cover past or current expiry, the next 24 hours, after 24 hours through seven days, after seven through thirty days, and later. A sparse calendar shows at most 31 UTC dates in the next thirty rolling days. Expiry is issued time plus duration, not proof of cancellation or completion. Full-response totals keep their scope; local controls make no new reads and reset on refresh or page changes, including repeated provider timestamps.
@@ -358,7 +360,11 @@ Research and base colony lists also use bounded manual slices, with exact IDs, c
 
 The runtime is Vinext/React on Cloudflare Workers, with Cloudflare D1 storage and Sites hosting integration. It is not a standalone Next.js server.
 
-Use Node.js **22.13.0 or newer** and **pnpm 11.25.0**. Install the locked dependencies from the project directory, including the build dependencies:
+Use Node.js **22.13.0 or newer** and **pnpm 11.25.0**.
+
+On x64 Windows, the local Cloudflare Worker also requires the Microsoft Visual C++ v14 x64 runtime. If the build succeeds but local Wrangler startup or a local D1 command reports `write EOF`, check whether that runtime is installed. A missing runtime DLL can cause Windows to stop `workerd.exe` with code `0xC0000135`. Install or repair the x64 redistributable, then retry the command. [Microsoft Visual C++ Redistributable downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+
+Install the locked dependencies from the project directory, including the build dependencies:
 
 ```sh
 pnpm install --frozen-lockfile

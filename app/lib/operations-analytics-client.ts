@@ -55,7 +55,7 @@ const industrySchema = z.strictObject({
 });
 function blankFreshness(value: z.infer<typeof freshness>): boolean { return value.state === 'unknown' && value.retrievedAt === null && value.cacheExpires === null && value.lastModified === null; }
 function validFreshness(value: z.infer<typeof freshness>, generatedAt: string): boolean {
-  return value.retrievedAt !== null && Date.parse(value.retrievedAt) <= Date.parse(generatedAt) + 60000 && value.state === (value.cacheExpires === null ? 'unknown' : Date.parse(value.cacheExpires) <= Date.parse(generatedAt) ? 'stale' : 'fresh');
+  return value.retrievedAt !== null && Date.parse(value.retrievedAt) <= Date.parse(generatedAt) + 60000 && value.state === (Date.parse(value.retrievedAt) > Date.parse(generatedAt) || value.cacheExpires === null ? 'unknown' : Date.parse(value.cacheExpires) <= Date.parse(generatedAt) ? 'stale' : 'fresh');
 }
 export function inventoryAnalyticsResponse(value: unknown, input: InventoryAnalyticsArgs): InventoryAnalytics {
   const args = inventoryArgsSchema.safeParse(input); if (!args.success) throw invalidSelection();

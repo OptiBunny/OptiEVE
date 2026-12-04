@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData } from './eve';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { CalendarAnalytics, CalendarEvent, CalendarEventResponse, CalendarSchedule } from './calendar-analytics-types';
 
@@ -105,7 +105,7 @@ function accept(selected: Selection, value: unknown) {
 function project(selected: Selection, accepted: ReturnType<typeof accept>, completed: number): CalendarAnalytics {
   if (Date.parse(accepted.retrievedAt) > completed + 60000) return invalid();
   const { events, coverage, retrievedAt, cacheExpires, lastModified } = accepted;
-  const state = cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= completed ? 'stale' : 'fresh';
+  const state = analyticsCacheFreshness(retrievedAt, cacheExpires, completed);
   const result = blank(selected, completed, state === 'fresh' ? 'ready' : 'partial', `One returned calendar-summary batch; source freshness is ${state}. Event dates and response states do not establish attendance or completion. No history is saved.`);
   result.coverage = coverage; result.freshness = { state, retrievedAt, cacheExpires, lastModified }; result.events = events;
   result.summary = { events: events.length, datedEvents: events.filter(row => row.date !== null).length, missingEventIds: events.filter(row => row.eventId === null).length,
@@ -145,4 +145,7 @@ export function createCalendarAnalyticsReader(dependencies: Dependencies) {
     }
   };
 }
-export const readCalendarAnalytics = createCalendarAnalyticsReader({ connections: listConnections, character: readCharacterData });
+export const readCalendarAnalytics = createCalendarAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

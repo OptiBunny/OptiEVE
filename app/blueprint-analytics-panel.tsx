@@ -34,7 +34,8 @@ function Efficiency({ title, values }: { title: string; values: { level: number;
 }
 function TypeCounts({ values }: { values: BlueprintAnalytics['typeCounts'] }) {
   const [query, setQuery] = useState(''), [offset, setOffset] = useState(0);
-  const matching = useMemo(() => values.filter(row => `${row.name} ${row.typeId}`.toLocaleLowerCase().includes(query.toLocaleLowerCase())), [values, query]);
+  const term = query.trim().toLowerCase();
+  const matching = useMemo(() => values.filter(row => `${row.name} ${row.typeId}`.toLowerCase().includes(term)), [values, term]);
   return <details><summary>All blueprint type counts ({values.length})</summary><label htmlFor="blueprint-type-count-search">Find blueprint type counts</label><input id="blueprint-type-count-search" type="search" maxLength={200} value={query} onChange={event => { setQuery(event.target.value); setOffset(0); }} placeholder="Type name or ID"/>
     <div className="workspace-table-scroll" tabIndex={0} role="region" aria-label="Blueprint type counts"><table className="workspace-table"><caption>Blueprint types {matching.length ? offset + 1 : 0}–{Math.min(offset + 100, matching.length)} of {matching.length} — accepted records only</caption><thead><tr><th scope="col">Type</th><th scope="col">Records</th></tr></thead><tbody>{matching.slice(offset, offset + 100).map(row => <tr key={row.typeId}><th scope="row">{row.name} · {row.typeId}</th><td>{row.records.toLocaleString()}</td></tr>)}</tbody></table></div><Pagination offset={offset} count={matching.length} setOffset={setOffset} unit="blueprint type counts"/>
   </details>;
@@ -83,8 +84,9 @@ export default function BlueprintAnalyticsPanel({ characters, openConnections }:
     } finally { if (request.current === controller) { setBusy(false); setProgress(null); } }
   }
   const collection = result && isCollection(result) ? result : null, single = result && !isCollection(result) ? result : null;
-  const matching = useMemo(() => (result?.blueprints ?? []).filter(row => (kind === 'all' || kind === row.kind) && `${row.name} ${row.typeId}`.toLocaleLowerCase().includes(query.toLocaleLowerCase())).sort((a, b) =>
-    (sort === 'material' ? b.materialEfficiency - a.materialEfficiency : sort === 'time' ? b.timeEfficiency - a.timeEfficiency : 0) || a.name.localeCompare(b.name) || a.typeId - b.typeId || a.row - b.row), [result, query, kind, sort]);
+  const term = query.trim().toLowerCase();
+  const matching = useMemo(() => (result?.blueprints ?? []).filter(row => (kind === 'all' || kind === row.kind) && `${row.name} ${row.typeId}`.toLowerCase().includes(term)).sort((a, b) =>
+    (sort === 'material' ? b.materialEfficiency - a.materialEfficiency : sort === 'time' ? b.timeEfficiency - a.timeEfficiency : 0) || a.name.localeCompare(b.name) || a.typeId - b.typeId || a.row - b.row), [result, term, kind, sort]);
   const shown = matching.slice(offset, offset + 100);
   if (!characters.length) return <section className="panel"><h2>Blueprint analytics</h2><p>Connect a character to explore its blueprint composition and reported efficiency.</p><button className="button secondary" onClick={openConnections}>Set up a connection</button></section>;
   return <section aria-labelledby="blueprint-analytics-heading"><div className="overview-heading"><div><p className="eyebrow">BLUEPRINT LIBRARY · READ ONLY</p><h2 id="blueprint-analytics-heading">Blueprint analytics</h2></div><button className="small" onClick={openConnections}>Manage connections</button></div>

@@ -4,6 +4,9 @@ import type { WalletHistoryDays } from './wallet-history-types';
 
 export const WALLET_HISTORY_MAX_BYTES = 1024 * 1024;
 export const WALLET_HISTORY_SCOPE = 'esi-wallet.read_character_wallet.v1';
+export class WalletHistoryFullError extends EveError {
+  constructor() { super('Private history storage is full. Shorten retention or clear history before capturing again. No new events were saved.', 409); }
+}
 export type WalletHistoryRecord = { generation: string; enabled: boolean; retentionDays: WalletHistoryDays; encrypted: string };
 export type WalletHistoryOwner = { epoch: string; scopes: string[]; record: WalletHistoryRecord | null };
 export type WalletHistoryStorage = {
@@ -57,7 +60,7 @@ export function createWalletHistoryStorage(database: () => D1Database, keyValue:
     },
     async seal(user, characterId, value) {
       const bytes = new TextEncoder().encode(JSON.stringify(value));
-      if (bytes.byteLength > WALLET_HISTORY_MAX_BYTES) throw new EveError('Private history storage is full. Shorten retention or clear history before capturing again. No new events were saved.', 409);
+      if (bytes.byteLength > WALLET_HISTORY_MAX_BYTES) throw new WalletHistoryFullError();
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: binding(user, characterId) }, await key(), bytes);
       return `${encode(iv)}.${encode(new Uint8Array(encrypted))}`;

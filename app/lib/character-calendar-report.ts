@@ -2,7 +2,8 @@ import { EveError } from './eve';
 import { readCalendarAnalytics } from './calendar-analytics';
 import type { CalendarAnalytics } from './calendar-analytics-types';
 
-export type CharacterCalendarReport = Omit<CalendarAnalytics, 'events' | 'limitations'> & {
+export type CharacterCalendarReport = Omit<CalendarAnalytics, 'events' | 'limitations' | 'coverage'> & {
+  coverage: Omit<CalendarAnalytics['coverage'], 'events'> & { events: number | null };
   events: { row: number; date: string | null; response: CalendarAnalytics['events'][number]['response']; importance: number | null }[];
   preview: { limit: 20; totalEvents: number | null; shownEvents: number | null; omittedEvents: number | null };
   limitations: string[];
@@ -11,7 +12,7 @@ export type CharacterCalendarReport = Omit<CalendarAnalytics, 'events' | 'limita
 export function projectCharacterCalendarReport(value: CalendarAnalytics): CharacterCalendarReport {
   const result: CharacterCalendarReport = {
     characterId: value.characterId, generatedAt: value.generatedAt, status: value.status, message: value.message, scope: value.scope,
-    coverage: { kind: value.coverage.kind, fromEvent: value.coverage.fromEvent, nextFromEvent: value.coverage.nextFromEvent, continuation: value.coverage.continuation, events: value.coverage.events },
+    coverage: { kind: value.coverage.kind, fromEvent: value.coverage.fromEvent, nextFromEvent: value.coverage.nextFromEvent, continuation: value.coverage.continuation, events: value.summary !== null ? value.coverage.events : null },
     freshness: { state: value.freshness.state, retrievedAt: value.freshness.retrievedAt, cacheExpires: value.freshness.cacheExpires, lastModified: value.freshness.lastModified },
     summary: value.summary === null ? null : { events: value.summary.events, datedEvents: value.summary.datedEvents, missingEventIds: value.summary.missingEventIds, missingTitles: value.summary.missingTitles, emptyTitles: value.summary.emptyTitles, redactedTitles: value.summary.redactedTitles, missingImportance: value.summary.missingImportance },
     responseCounts: value.responseCounts.map(row => ({ response: row.response, events: row.events })),

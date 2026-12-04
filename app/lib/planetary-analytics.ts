@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData } from './eve';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { PlanetaryAnalytics, PlanetaryAnalyticsArgs, PlanetaryExtractor, PlanetarySchedule, PlanetarySource, PlanetaryType } from './planetary-analytics-types';
 
@@ -69,10 +69,8 @@ function expiry(value: Record<string, unknown>, received: number): string | null
   const directives = control.map(part => /^\s*max-age(?=\s*(?:=|$))(.*)$/is.exec(part)).filter(match => match !== null);
   if (directives.length > 1) return null;
   const match = directives[0] && /^=(\d+)\s*$/.exec(directives[0][1]), maxAge = match ? Number(match[1]) : null;
-  const cached = integer(maxAge, 0, 604800) && date !== null && date <= received + 60000 ? Math.min(date + maxAge * 1000, received + (maxAge - age) * 1000) : null;
-  if (directives.length && cached === null) return null;
-  const until = expires === null ? cached : cached === null ? expires : Math.min(expires, cached), normalized = until === null ? null : new Date(until).toISOString();
-  return normalized?.length === 24 ? normalized : null;
+  if (directives.length && !integer(maxAge, 0, 604800)) return null;
+  return analyticsCacheExpiry(expires, date, received, age, maxAge, value.cacheTiming);
 }
 const emptyFreshness = (): PlanetarySource['freshness'] => ({ state: 'unknown', retrievedAt: null, cacheExpires: null, lastModified: null });
 const notRequested = (): PlanetarySource => ({ status: 'not_requested', rows: null, message: 'This source was not requested.', freshness: emptyFreshness() });
@@ -96,7 +94,7 @@ function envelope(value: unknown, selected: PlanetaryAnalyticsArgs, dataset: 'pl
       ['page', 'pages', 'nextPage', 'nextFromId', 'nextBeforeId', 'nextFromEvent', 'after', 'before', 'pageLimit', 'morePagesAvailable', 'pageLimitReached'].some(key => pagination[key] != null)) return invalid();
   const retrievedAt = timestamp(value.retrievedAt); if (!retrievedAt || Date.parse(retrievedAt) > at + 60000) return invalid();
   const cacheExpires = expiry(value, Date.parse(retrievedAt)), modified = headerTime(value.lastModified);
-  const freshness: PlanetarySource['freshness'] = { state: cacheExpires === null ? 'unknown' : Date.parse(cacheExpires) <= at ? 'stale' : 'fresh', retrievedAt, cacheExpires, lastModified: modified === null ? null : new Date(modified).toISOString() };
+  const freshness: PlanetarySource['freshness'] = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, at), retrievedAt, cacheExpires, lastModified: modified === null ? null : new Date(modified).toISOString() };
   return { data: value.data, freshness };
 }
 function colonyList(data: unknown, selected: PlanetaryAnalyticsArgs): { colony: PlanetaryAnalytics['colony']; rows: number } {
@@ -151,7 +149,7 @@ function schedule(rows: PlanetaryExtractor[], at: number): PlanetarySchedule {
 }
 function finish(value: PlanetaryAnalytics, at: number): PlanetaryAnalytics {
   value.generatedAt = new Date(at).toISOString();
-  for (const source of Object.values(value.sources)) source.freshness.state = source.freshness.cacheExpires === null ? 'unknown' : Date.parse(source.freshness.cacheExpires) <= at ? 'stale' : 'fresh';
+  for (const source of Object.values(value.sources)) source.freshness.state = analyticsCacheFreshness(source.freshness.retrievedAt, source.freshness.cacheExpires, at);
   if (value.summary) {
     value.schedule = schedule(value.extractors, at);
     value.status = Object.values(value.sources).every(source => source.status === 'ready' && source.freshness.state === 'fresh') && value.summary.pinCountMatchesListing && value.summary.missingExpiryPins === 0 && value.summary.missingProductPins === 0 ? 'ready' : 'partial';
@@ -169,37 +167,60 @@ export function createPlanetaryAnalyticsReader(dependencies: Dependencies) {
   return async (user: string, input: unknown, options: { signal?: AbortSignal } = {}): Promise<PlanetaryAnalytics> => {
     const selected = validatePlanetaryAnalyticsArgs(input), now = dependencies.now ?? Date.now;
     if (typeof user !== 'string' || !user) throw new EveError('Sign in to this private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000); signal.throwIfAborted();
+    const timeLimit = 55000, deadline = now() + timeLimit;
+    const timeout = AbortSignal.timeout(timeLimit), signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const stopped = () => signal.aborted || now() >= deadline;
+    const check = () => {
+      signal.throwIfAborted();
+      if (now() >= deadline) throw new EveError('The colony request reached its time limit.', 504);
+    };
+    signal.throwIfAborted();
     const result = blank(selected, now()); let connection: { characterId: number; scopes: string[] } | undefined;
-    try { connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId); }
+    try {
+      check();
+      connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId);
+      check();
+    }
     catch { result.message = 'Connection status could not be checked or the request was cancelled. Refresh to try again.'; return finish(result, now()); }
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     if (!connection.scopes.includes(scope)) { result.status = 'needs_permission'; result.message = 'This character has not granted the existing planetary read permission. Review Connections; no extra access is requested automatically.'; return finish(result, now()); }
     let stage: 'colonies' | 'layout' = 'colonies';
     try {
+      check();
       const listResponse = envelope(await abortable(() => dependencies.character(user, { characterId: selected.characterId, dataset: 'planets' }, signal), signal), selected, 'planets', now());
+      check();
       const listed = colonyList(listResponse.data, selected);
+      check();
       result.sources.colonies = { status: 'ready', message: 'The owned colony list was accepted; only the selected colony is shown.', rows: listed.rows, freshness: listResponse.freshness };
       result.colony = listed.colony;
       if (!result.colony) { result.message = 'The selected planet is not in this character’s returned colony list. No layout was requested.'; return finish(result, now()); }
       stage = 'layout';
+      check();
       const layoutResponse = envelope(await abortable(() => dependencies.character(user, { characterId: selected.characterId, dataset: 'planet', parameters: { planetId: selected.planetId } }, signal), signal), selected, 'planet', now());
+      check();
       const projected = layout(layoutResponse.data);
+      check();
       result.sources.layout = { status: 'ready', message: 'One selected colony layout was accepted. HTTP freshness does not establish current simulation state.', rows: projected.pins, freshness: layoutResponse.freshness };
       result.extractors = projected.extractors;
       result.summary = { pins: projected.pins, extractorPins: projected.extractors.length, pinsWithoutExtractorDetails: projected.pins - projected.extractors.length,
         missingExpiryPins: projected.extractors.filter(row => row.expiresAt === null).length, missingProductPins: projected.extractors.filter(row => row.productTypeId === null).length,
         pinCountMatchesListing: projected.pins === result.colony.reportedPins };
       result.message = 'Reported extractor evidence for one selected colony. View the colony in EVE to update its simulation; no running state, completion or yield is inferred.';
-      return finish(result, now());
+      const completed = finish(result, now());
+      check();
+      return completed;
     } catch (error) {
-      const unavailable = signal.aborted || error instanceof EveError && [401, 403, 404, 409, 429].includes(error.status);
+      const timedOutOrCancelled = stopped();
+      const unavailable = timedOutOrCancelled || error instanceof EveError && [401, 403, 404, 409, 429].includes(error.status);
       result.status = unavailable ? 'unavailable' : 'error';
-      result.message = signal.aborted ? 'The colony request was cancelled or reached its time limit. No extractor schedule is assumed.' : unavailable ? 'The selected colony source could not be read with the current authorization or provider availability. Refresh Connections before retrying.' : 'Colony data could not be summarized within the accepted format and limits. Missing evidence is unknown, not zero.';
+      result.message = timedOutOrCancelled ? 'The colony request was cancelled or reached its time limit. No extractor schedule is assumed.' : unavailable ? 'The selected colony source could not be read with the current authorization or provider availability. Refresh Connections before retrying.' : 'Colony data could not be summarized within the accepted format and limits. Missing evidence is unknown, not zero.';
       result.sources[stage] = { status: unavailable ? 'unavailable' : 'error', message: result.message, rows: null, freshness: emptyFreshness() };
       result.summary = null; result.schedule = null; result.extractors = [];
       return finish(result, now());
     }
   };
 }
-export const readPlanetaryAnalytics = createPlanetaryAnalyticsReader({ connections: listConnections, character: readCharacterData });
+export const readPlanetaryAnalytics = createPlanetaryAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

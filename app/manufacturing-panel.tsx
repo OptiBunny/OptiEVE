@@ -112,9 +112,24 @@ function ManufacturingWorkspace({ characters: available, openConnections, demo }
   const generation = useRef(0), pending = useRef<AbortController | null>(null);
   const clear = useCallback(() => { generation.current++; pending.current?.abort(); pending.current = null; setBusy(null); setResult(null); setSearch(null); setBlueprints(null); setCatalog(null); setLocalPage(0); setError(''); }, []);
   useEffect(() => { const request = pending; return () => { request.current?.abort(); }; }, []);
-  const editContext = <K extends keyof ContextDraft>(key: K, value: ContextDraft[K]) => { clear(); setContext(previous => ({ ...previous, [key]: value })); setJobs([blankJob('job-1', demo)]); setActiveJob('job-1'); setPage('1'); };
+  const editContext = <K extends keyof ContextDraft>(key: K, value: ContextDraft[K]) => {
+    clear();
+    setContext(previous => {
+      if ((key === 'characterId' || key === 'entity') && previous[key] !== value) {
+        return { ...previous, [key]: value, wallet: '', hangars: '', structure: '', useStock: false, locations: '', reviewed: false, orders: '' };
+      }
+      return { ...previous, [key]: value };
+    });
+    if (key === 'orders' || key === 'reviewed' || key === 'privatePages' || key === 'marketPages') return;
+    setJobs([blankJob('job-1', demo)]);
+    setActiveJob('job-1');
+    setPage('1');
+  };
   const editJob = (key: string, patch: Partial<JobDraft>) => { clear(); setJobs(previous => previous.map(job => job.key === key ? { ...job, ...patch } : job)); };
-  function changeMode(value: Mode) { clear(); setMode(value); setJobs([blankJob('job-1', demo)]); setActiveJob('job-1'); setPage('1'); }
+  function changeMode(value: Mode) {
+    if (value === mode) return;
+    clear(); setMode(value); setJobs([blankJob('job-1', demo)]); setActiveJob('job-1'); setPage('1');
+  }
   async function run(request: ManufacturingRequest, label: string) {
     clear(); const controller = new AbortController(), token = generation.current; pending.current = controller; setBusy(label);
     try { const response = demo ? await manufacturingDemoRequest(request, scenario, controller.signal) : await manufacturingRequest(request, controller.signal); if (token !== generation.current || controller.signal.aborted) return;
@@ -131,7 +146,7 @@ function ManufacturingWorkspace({ characters: available, openConnections, demo }
     {demo && <div className="manufacturing-notice"><strong>Synthetic demo · no EVE connection</strong><p>All pilots, recipes, stock, prices and wallets here are invented. Nothing is sent to EVE or saved. These examples demonstrate the planning rules, not real trading opportunities.</p><label htmlFor="manufacturing-scenario">Example evidence</label><select id="manufacturing-scenario" value={scenario} onChange={event => { clear(); setScenario(event.target.value as DemoScenario); setContext(contextDraft(true)); setJobs([blankJob('job-1', true)]); setActiveJob('job-1'); }}><option value="complete">Complete evidence · shared stock</option><option value="missing">Missing evidence · unknown values</option><option value="scarce">Scarce resources · limited wallet and depth</option></select></div>}
     <div className="manufacturing-modes" aria-label="Manufacturing mode">{([['assess', 'One job'], ['compare', 'Compare candidates'], ['plan', 'Production plan']] as const).map(([value, label]) => <button type="button" key={value} aria-pressed={mode === value} onClick={() => changeMode(value)}>{label}</button>)}</div>
     {noOwner && <div className="manufacturing-notice"><p>Connect a character to load owned blueprints and assess a live scenario. Public recipe search is available without an EVE authorization.</p><button className="small" type="button" onClick={openConnections}>Open connections</button></div>}
-    <fieldset className="manufacturing-section"><legend>1 · Shared resource context</legend><p className="manufacturing-note">All selected jobs use this owner, wallet, stock and market. Changing context clears loaded evidence and job selections.</p><div className="manufacturing-grid">
+    <fieldset className="manufacturing-section"><legend>1 · Shared resource context</legend><p className="manufacturing-note">Changing the owner, funding, stock or location clears job selections. Editing order exclusions or read limits keeps your jobs and clears the previous estimate.</p><div className="manufacturing-grid">
       <label className="manufacturing-field" htmlFor="manufacturing-character"><span>Character</span><select id="manufacturing-character" value={context.characterId} onChange={event => editContext('characterId', event.target.value)}><option value="">Select character</option>{available.map(character => <option key={character.characterId} value={character.characterId}>{character.name}</option>)}</select></label>
       <label className="manufacturing-field" htmlFor="manufacturing-entity"><span>Resource owner</span><select id="manufacturing-entity" value={context.entity} onChange={event => editContext('entity', event.target.value as ContextDraft['entity'])}><option value="character">Character wallet and stock</option><option value="corporation">Corporation wallet and stock</option></select></label>
       {context.entity === 'corporation' && <><Field id="manufacturing-wallet" label="Corporation wallet division" value={context.wallet} onChange={value => editContext('wallet', value)} hint="Choose one division, 1–7. Required roles and read scopes are checked." />{context.useStock && <Field id="manufacturing-hangars" label="Corporation hangar divisions" value={context.hangars} onChange={value => editContext('hangars', value)} numeric={false} hint="Comma-separated divisions, 1–7. Only this stock is eligible." />}</>}

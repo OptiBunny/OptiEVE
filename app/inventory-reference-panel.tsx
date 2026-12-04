@@ -10,7 +10,8 @@ const labels: Record<InventoryReferenceState, string> = { priced: 'Average price
 export default function InventoryReferencePanel({ result }: { result: InventoryReferenceAnalytics }) {
   const [query, setQuery] = useState(''), [state, setState] = useState('all'), [type, setType] = useState('all'), [offset, setOffset] = useState(0);
   const items = useMemo(() => new Map(result.inventory.types.map(item => [item.typeId, item])), [result]);
-  const matching = result.types.filter(row => (state === 'all' || state === row.state) && (type === 'all' || type === String(row.typeId)) && `${items.get(row.typeId)?.name} ${row.typeId} ${items.get(row.typeId)?.categoryName}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+  const term = query.trim().toLowerCase();
+  const matching = result.types.filter(row => (state === 'all' || state === row.state) && (type === 'all' || type === String(row.typeId)) && `${items.get(row.typeId)?.name} ${row.typeId} ${items.get(row.typeId)?.categoryName}`.toLowerCase().includes(term));
   const priced = result.types.filter(row => row.state === 'priced'), top = [...priced].sort((a, b) => compareReferenceISK(b.referenceISK!, a.referenceISK!) || a.typeId - b.typeId).slice(0, 12), maximum = decimalMaximum(top.map(row => row.referenceISK!)), shown = matching.slice(offset, offset + 100);
   function reset() { setQuery(''); setState('all'); setType('all'); setOffset(0); }
   if (result.summary === null) return <article className="overview-card analytics-section" aria-label="Inventory reference subtotal"><h3>Inventory reference unavailable</h3><p>{result.message}</p><p>No reference subtotal is inferred without accepted inventory evidence.</p></article>;

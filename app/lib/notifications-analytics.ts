@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { buildCharacterRequest } from './character-data';
-import { overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, overviewDate } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import { notificationTypes } from './notifications-analytics-types';
 import type { NotificationCell, NotificationDaily, NotificationType, NotificationTypeCount, NotificationsAnalytics, NotificationsAnalyticsArgs, NotificationsFreshness, NotificationsStatus } from './notifications-analytics-types';
@@ -117,7 +117,7 @@ export function createNotificationsAnalyticsReader(dependencies: Dependencies) {
       const raw = await abortable(() => dependencies.character(user, args, signal), signal); budget();
       const accepted = envelope(raw, args, now()), grouped = aggregate(accepted.data); budget();
       const at = now(), freshness = accepted.freshness;
-      freshness.state = freshness.cacheExpires === null ? 'unknown' : Date.parse(freshness.cacheExpires) <= at ? 'stale' : 'fresh';
+      freshness.state = analyticsCacheFreshness(freshness.retrievedAt, freshness.cacheExpires, at);
       const result: NotificationsAnalytics = { characterId: selected.characterId, generatedAt: new Date(at).toISOString(), scope,
         status: freshness.state === 'fresh' && grouped.summary.unrecognizedTypeNotifications === 0 ? 'ready' : 'partial',
         message: 'Date, type and read-state counts from one returned notification response; no complete-history or current-state claim.',
@@ -131,4 +131,7 @@ export function createNotificationsAnalyticsReader(dependencies: Dependencies) {
     }
   };
 }
-export const getNotificationsAnalytics = createNotificationsAnalyticsReader({ connections: listConnections, character: readCharacterData });
+export const getNotificationsAnalytics = createNotificationsAnalyticsReader({
+  connections: listConnections,
+  character: (user, args, signal) => readCharacterData(user, args, signal, { includeCacheTiming: true }),
+});

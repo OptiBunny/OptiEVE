@@ -137,7 +137,7 @@ function cacheDirectives(control: string): string[] | null {
   parts.push(control.slice(start));
   return parts;
 }
-function catalogExpiry(headers: Headers, now: number): string | null {
+function catalogExpiry(headers: Headers, now: number, requestedAt: number): string | null {
   const expires = headerDate(headers.get('expires'), now), date = headerDate(headers.get('date'), now);
   const rawControl = headers.get('cache-control'), control = rawControl && rawControl.length <= 256 && !/[\x00-\x1f\x7f]/.test(rawControl) ? rawControl : null;
   if (rawControl !== null && (rawControl.length > 256 || /[\x00-\x1f\x7f]/.test(rawControl))) return null;
@@ -146,8 +146,9 @@ function catalogExpiry(headers: Headers, now: number): string | null {
   const rawAge = headers.get('age'), age = rawAge === null ? 0 : /^\d+$/.test(rawAge) ? Number(rawAge) : NaN;
   const maxAgeDirective = directives.map(directive => /^\s*max-age(?=\s*(?:=|$))([\s\S]*)$/i.exec(directive)).find(Boolean);
   const match = maxAgeDirective && /^=(\d+)\s*$/.exec(maxAgeDirective[1]), maxAge = match ? Number(match[1]) : null;
-  const maxAgeExpiry = maxAge !== null && integer(maxAge, 0, 604800) && integer(age, 0, 604800) && date !== null && date <= now + 60000 ? Math.min(date + maxAge * 1000, now + (maxAge - age) * 1000) : null;
-  let expiry = expires === null ? maxAgeExpiry : maxAgeExpiry === null ? expires : Math.min(expires, maxAgeExpiry);
+  const maxAgeExpiry = maxAge !== null && integer(maxAge, 0, 604800) && integer(age, 0, 604800) && date !== null && date <= now + 60000 ? Math.min(date + maxAge * 1000, requestedAt + (maxAge - age) * 1000) : null;
+  const expiresDeadline = expires === null ? null : Math.min(expires, requestedAt + (expires - (date ?? now)) - age * 1000);
+  let expiry = expiresDeadline === null ? maxAgeExpiry : maxAgeExpiry === null ? expiresDeadline : Math.min(expiresDeadline, maxAgeExpiry);
   if (directives.some(directive => /^\s*(?:no-cache|no-store)\s*$/i.test(directive))) expiry = now;
   else if (!integer(age, 0, 604800) || maxAgeDirective && maxAgeExpiry === null) expiry = null;
   const normalized = expiry === null ? null : new Date(expiry).toISOString();
@@ -158,12 +159,15 @@ export function createManufacturingCatalogStatusReader(dependencies: StatusDepen
     const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000);
     const now = dependencies.now ?? Date.now;
     let current: { buildNumber: number; releaseDate: string } | null = null;
-    let cacheHeaders: Headers | null = null;
+    const requestedAt = now();
+    let cacheExpires: string | null = null, receivedAt: number | null = null;
     let response: Response | undefined, reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       signal.throwIfAborted();
       response = await (dependencies.fetch ?? fetch)(latestUrl, { method: 'GET', headers: { Accept: 'application/jsonl, application/x-ndjson, text/plain', 'User-Agent': 'OptiEVE/1.0 (public SDE freshness check)' }, redirect: 'manual', signal });
       if (response.status !== 200 || !response.body) throw new Error('Public manifest unavailable');
+      receivedAt = now();
+      cacheExpires = catalogExpiry(response.headers, receivedAt, requestedAt);
       const declared = response.headers.get('content-length'); if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > 8192)) throw new Error('Public manifest size');
       reader = response.body.getReader();
       const joined = new Uint8Array(8192); let bytes = 0;
@@ -178,14 +182,14 @@ export function createManufacturingCatalogStatusReader(dependencies: StatusDepen
       if (matches.length !== 1 || !record(matches[0]) || !integer(matches[0].buildNumber) || typeof matches[0].releaseDate !== 'string' ||
           !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(matches[0].releaseDate) || !Number.isFinite(Date.parse(matches[0].releaseDate)) || new Date(matches[0].releaseDate).toISOString() !== matches[0].releaseDate.replace('Z', '.000Z')) throw new Error('Public manifest shape');
       current = { buildNumber: matches[0].buildNumber, releaseDate: matches[0].releaseDate };
-      cacheHeaders = response.headers;
       signal.throwIfAborted();
-    } catch { current = null; cacheHeaders = null; /* Never expose arbitrary response text, URLs or exception details. */ }
+    } catch { current = null; cacheExpires = null; /* Never expose arbitrary response text, URLs or exception details. */ }
     finally {
       if (reader) { void reader.cancel().catch(() => {}); reader.releaseLock(); }
       else if (response?.body && !response.body.locked) void response.body.cancel().catch(() => {});
     }
-    const completedAt = now(), checkedAt = new Date(completedAt).toISOString(), cacheExpires = cacheHeaders ? catalogExpiry(cacheHeaders, completedAt) : null;
+    const completedAt = now(), checkedAt = new Date(completedAt).toISOString();
+    if (receivedAt !== null && (receivedAt < requestedAt || completedAt < receivedAt)) cacheExpires = null;
     const staleOrUnknown = cacheExpires === null || Date.parse(cacheExpires) <= completedAt;
     const status = !current || staleOrUnknown || current.buildNumber < catalog.provenance.buildNumber || current.buildNumber === catalog.provenance.buildNumber && current.releaseDate !== catalog.provenance.releaseDate ? 'unverified' : current.buildNumber === catalog.provenance.buildNumber ? 'current' : 'update_required';
     return { status, checkedAt, cacheExpires, latest: current, pinned: getCatalogProvenance(), source: latestUrl, message: status === 'current' ? 'The pinned catalog matches the official latest-build manifest at this check. The manifest can be cached by CCP for five minutes; recipes are versioned static data, not market prices.' : status === 'update_required' ? 'CCP reports a newer SDE build. Update and review the public catalog before treating recipes as current; do not silently replace the pinned source at runtime.' : 'Current SDE freshness could not be established. Keep the pinned build and release date visible and do not claim current recipe data.' };

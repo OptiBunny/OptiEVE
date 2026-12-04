@@ -42,7 +42,7 @@ export function savedFittingsResponse(value: unknown, input: SavedFittingsArgs):
     if (result.summary !== null || result.coverage.kind !== 'unavailable' || result.coverage.fittings !== null || result.coverage.itemRecords !== null || result.fittings.length || result.types.length || result.hullCounts.length || result.itemPresence.length || result.flagCounts.length || fresh.state !== 'unknown' || fresh.retrievedAt !== null || fresh.cacheExpires !== null || fresh.lastModified !== null) throw invalid();
     return result;
   }
-  if (!result.summary || result.coverage.kind !== 'returned_response' || fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > now + 60000 || fresh.state !== (fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= now ? 'stale' : 'fresh')) throw invalid();
+  if (!result.summary || result.coverage.kind !== 'returned_response' || fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > now + 60000 || fresh.state !== (fresh.retrievedAt > result.generatedAt || fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= now ? 'stale' : 'fresh')) throw invalid();
   const hulls = new Map<number, number>(), itemTypes = new Map<number, { fittings: number; itemRecords: number }>(), flagTotals = new Map<FittingFlagGroup, number>(groups.map(key => [key, 0]));
   let itemRecords = 0, emptyFittings = 0, emptyNames = 0, redactedNames = 0, truncatedNames = 0;
   for (const [index, fitting] of result.fittings.entries()) {
