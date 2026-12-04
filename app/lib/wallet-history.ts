@@ -87,7 +87,8 @@ function retained(payload: Payload, retentionDays: WalletHistoryDays, at: number
   // Apply the same observation rule to saved captures when an older installation is upgraded.
   return {
     ...payload,
-    events: payload.events.filter(event => Date.parse(event.date) >= cutoff && Date.parse(event.date) <= at + 60000),
+    // A clock correction can put a saved event ahead of this report. Only age expires it.
+    events: payload.events.filter(event => Date.parse(event.date) >= cutoff),
     lastCapture: capture && Date.parse(capture.retrievedAt) > Date.parse(capture.at)
       ? { ...capture, freshness: 'unknown' } : capture,
   };
@@ -105,7 +106,13 @@ function view(characterId: number, owner: WalletHistoryOwner, payload: Payload, 
   const saved = retained(payload, settings.retentionDays, at), currentStart = at - range * DAY;
   // Only explicitly requested comparisons use exact adjacent intervals. Preserve
   // legacy report behavior for provider timestamps within its 60-second tolerance.
-  const events = saved.events.filter(event => Date.parse(event.date) >= currentStart && (!comparePrevious || Date.parse(event.date) <= at));
+  const visibleThrough = comparePrevious ? at : at + 60000;
+  const events = saved.events.filter(event => {
+    const timestamp = Date.parse(event.date);
+    return timestamp >= currentStart && timestamp <= visibleThrough;
+  });
+  const captureAhead = saved.lastCapture !== null && Date.parse(saved.lastCapture.at) > at + 60000;
+  if (captureAhead) message += ' The last capture is ahead of the current server clock. Its details will reappear when the clock catches up.';
   const total = walletActivityBucket(), daily = new Map<string, ReturnType<typeof walletActivityBucket>>(), categories = new Map<WalletActivityCategoryId, ReturnType<typeof walletActivityBucket>>();
   let earliest: string | null = null, latest: string | null = null;
   for (const event of events) {
@@ -143,7 +150,7 @@ function view(characterId: number, owner: WalletHistoryOwner, payload: Payload, 
       categories: [...categories].sort(([a], [b]) => a.localeCompare(b)).map(([id, value]) => ({ id, label: walletActivityCategoryLabels[id], ...walletActivityProject(value) })),
     },
     ...(comparison ? { comparison } : {}),
-    lastCapture: saved.lastCapture, limits: { maxPages: MAX_PAGES, maxEvents: MAX_EVENTS }, precisionPolicy: walletActivityPrecisionPolicy, limitations: [...limitations],
+    lastCapture: captureAhead ? null : saved.lastCapture, limits: { maxPages: MAX_PAGES, maxEvents: MAX_EVENTS }, precisionPolicy: walletActivityPrecisionPolicy, limitations: [...limitations],
   };
 }
 
@@ -215,7 +222,7 @@ export function createWalletHistoryService(deps: Dependencies) {
       payload = retained(payload, owner.record.retentionDays, now());
     }
     if (args.operation === 'status' || args.operation === 'report') {
-      const current = await cancellable(() => deps.storage.load(user, args.characterId), signal);
+      const current = await cancellable(() => deps.storage.load(user, args.characterId, 'revision'), signal);
       if (!current || current.epoch !== owner.epoch || current.record?.generation !== owner.record?.generation || current.scopes.includes(WALLET_HISTORY_SCOPE) !== granted) throw changed();
       return view(args.characterId, owner, payload, args.operation === 'report' ? args.days ?? 30 : 30, now(), granted ? 'Observed character-wallet cash flow only; gaps and older uncaptured activity remain unknown.' : 'Wallet read permission is missing. Stored history is hidden; you can pause or erase it.', args.operation === 'report' && args.comparePrevious === true);
     }
@@ -239,7 +246,11 @@ export function createWalletHistoryService(deps: Dependencies) {
     if (!current || current.epoch !== owner.epoch || current.record?.generation !== next.generation) throw changed();
     const currentGrant = current.scopes.includes(WALLET_HISTORY_SCOPE);
     if (requiresGrant && !currentGrant) throw new EveError('Wallet permission changed after this history action. Reload history status to check the saved result.', 403);
-    return view(args.characterId, current, currentGrant ? payload : empty(), 30, now(), message);
+    const result = view(args.characterId, current, currentGrant ? payload : empty(), 30, now(), message);
+    if (args.operation === 'capture' && result.lastCapture === null) {
+      throw new EveError('The capture was saved, but its details are outside the current report window. Reload saved history after checking the server clock.', 409);
+    }
+    return result;
   };
 }
 export const runWalletHistory = createWalletHistoryService({ storage: walletHistoryStorage, journal: readEve });

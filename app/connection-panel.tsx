@@ -4,28 +4,16 @@ import { callbackError, connectionAccessPreset, connectionRequest, connectionSta
 import OverviewPanel from './overview-panel';
 import { overviewDestination, type OverviewShortcut, type OverviewDestination } from './lib/overview-navigation';
 type OverviewHandoff = { shortcut: OverviewShortcut; target: OverviewDestination; context: string; generation: number };
-import CorporationPanel from './corporation-panel';
-import CharacterPanel from './character-panel';
-import ManufacturingPanel from './manufacturing-panel';
-import CharacterAnalyticsPanel from './character-analytics-panel';
-import CloneAnalyticsPanel from './clone-analytics-panel';
-import WalletAnalyticsPanel from './wallet-analytics-panel';
-import WalletHistoryPanel from './wallet-history-panel';
-import InventoryAnalyticsPanel from './inventory-analytics-panel';
-import IndustryAnalyticsPanel from './industry-analytics-panel';
-import HistoricalOrdersPanel from './historical-orders-panel';
-import OrderAnalyticsPanel from './order-analytics-panel';
-import MarketTransactionsPanel from './market-transactions-panel';
-import ContractsAnalyticsPanel from './contracts-analytics-panel';
-import CalendarAnalyticsPanel from './calendar-analytics-panel';
-import PersonalFreelancePanel from './personal-freelance-panel';
-import SavedFittingsPanel from './saved-fittings-panel';
-import MailAnalyticsPanel from './mail-analytics-panel';
-import ContactsAnalyticsPanel from './contacts-analytics-panel';
-import NotificationsAnalyticsPanel from './notifications-analytics-panel';
-import MarketHistoryPanel from './market-history-panel';
-import BlueprintAnalyticsPanel from './blueprint-analytics-panel';
 import WorkspaceNavigation, { type WorkspaceDestination } from './workspace-navigation';
+import {
+  BlueprintAnalyticsPanel, CalendarAnalyticsPanel, CharacterAnalyticsPanel,
+  CharacterPanel, CloneAnalyticsPanel, ContactsAnalyticsPanel,
+  ContractsAnalyticsPanel, CorporationPanel, HistoricalOrdersPanel,
+  IndustryAnalyticsPanel, InventoryAnalyticsPanel, MailAnalyticsPanel,
+  ManufacturingPanel, MarketHistoryPanel, MarketTransactionsPanel,
+  NotificationsAnalyticsPanel, OrderAnalyticsPanel, PersonalFreelancePanel,
+  SavedFittingsPanel, WalletAnalyticsPanel, WalletHistoryPanel,
+} from './workspace-panels';
 type CopyField = 'callback' | 'scopes';
 type SetupCopy = { field: CopyField; value: string; state: 'pending' | 'copied' | 'unavailable' };
 

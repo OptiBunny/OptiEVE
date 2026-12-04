@@ -9,8 +9,10 @@ export class WalletHistoryFullError extends EveError {
 }
 export type WalletHistoryRecord = { generation: string; enabled: boolean; retentionDays: WalletHistoryDays; encrypted: string };
 export type WalletHistoryOwner = { epoch: string; scopes: string[]; record: WalletHistoryRecord | null };
+type WalletHistoryRevision = { epoch: string; scopes: string[]; record: Pick<WalletHistoryRecord, 'generation'> | null };
 export type WalletHistoryStorage = {
   load(user: string, characterId: number): Promise<WalletHistoryOwner | null>;
+  load(user: string, characterId: number, projection: 'revision'): Promise<WalletHistoryRevision | null>;
   save(user: string, characterId: number, expected: WalletHistoryOwner, record: WalletHistoryRecord, requireGrant: boolean): Promise<boolean>;
   seal(user: string, characterId: number, value: unknown): Promise<string>;
   open(user: string, characterId: number, encrypted: string): Promise<unknown>;
@@ -21,7 +23,12 @@ function encode(bytes: Uint8Array): string {
   for (let start = 0; start < bytes.length; start += 8192) value += String.fromCharCode(...bytes.subarray(start, start + 8192));
   return btoa(value);
 }
-function decode(value: string) { return Uint8Array.from(atob(value), byte => byte.charCodeAt(0)); }
+function decode(value: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
 
 /** One encrypted row per owned character. Conditional SQL is the commit boundary. */
 export function createWalletHistoryStorage(database: () => D1Database, keyValue: () => string): WalletHistoryStorage {
@@ -33,20 +40,28 @@ export function createWalletHistoryStorage(database: () => D1Database, keyValue:
     } catch { throw new EveError('Secure private history storage is not configured.', 503); }
   }
   const binding = (user: string, characterId: number) => new TextEncoder().encode(`wallet-history:v1:${JSON.stringify([user, characterId])}`);
+  async function load(user: string, characterId: number): Promise<WalletHistoryOwner | null>;
+  async function load(user: string, characterId: number, projection: 'revision'): Promise<WalletHistoryRevision | null>;
+  async function load(user: string, characterId: number, projection?: 'revision'): Promise<WalletHistoryOwner | WalletHistoryRevision | null> {
+    // For ordinary ciphertext the byte length bounds the JS string length. Keep
+    // the original validation for any other SQLite value, including non-ASCII text.
+    const maxCiphertextLength = 1_500_000;
+    const ciphertext = projection === 'revision'
+      ? `CASE WHEN typeof(h.encrypted)='text' AND length(CAST(h.encrypted AS BLOB)) <= ${maxCiphertextLength} THEN '' ELSE h.encrypted END`
+      : 'h.encrypted';
+    const row = await database().prepare(`SELECT c.history_epoch,c.scopes,h.generation,h.enabled,h.retention_days,${ciphertext} AS encrypted FROM eve_connections c LEFT JOIN eve_wallet_history h ON h.user_id=c.user_id AND h.character_id=c.character_id WHERE c.user_id=? AND c.character_id=?`).bind(user, characterId).first<{ history_epoch: string; scopes: string; generation: string | null; enabled: number | null; retention_days: number | null; encrypted: string | null }>();
+    if (!row) return null;
+    let scopes: unknown;
+    try { scopes = JSON.parse(row.scopes); } catch { throw failed(); }
+    if (typeof row.history_epoch !== 'string' || row.history_epoch.length > 100 || !Array.isArray(scopes) || !scopes.every(item => typeof item === 'string')) throw failed();
+    const owner = { epoch: row.history_epoch, scopes };
+    if (row.generation === null) return { ...owner, record: null };
+    if (!/^[a-zA-Z0-9_-]{16,100}$/.test(row.generation) || row.enabled !== 0 && row.enabled !== 1 || ![30, 90, 365].includes(row.retention_days ?? 0) || typeof row.encrypted !== 'string' || row.encrypted.length > maxCiphertextLength) throw failed();
+    if (projection === 'revision') return { ...owner, record: { generation: row.generation } };
+    return { ...owner, record: { generation: row.generation, enabled: row.enabled === 1, retentionDays: row.retention_days as WalletHistoryDays, encrypted: row.encrypted } };
+  }
   return {
-    async load(user, characterId) {
-      const row = await database().prepare('SELECT c.history_epoch,c.scopes,h.generation,h.enabled,h.retention_days,h.encrypted FROM eve_connections c LEFT JOIN eve_wallet_history h ON h.user_id=c.user_id AND h.character_id=c.character_id WHERE c.user_id=? AND c.character_id=?').bind(user, characterId).first<{ history_epoch: string; scopes: string; generation: string | null; enabled: number | null; retention_days: number | null; encrypted: string | null }>();
-      if (!row) return null;
-      let scopes: unknown;
-      try { scopes = JSON.parse(row.scopes); } catch { throw failed(); }
-      if (typeof row.history_epoch !== 'string' || row.history_epoch.length > 100 || !Array.isArray(scopes) || !scopes.every(item => typeof item === 'string')) throw failed();
-      let record: WalletHistoryRecord | null = null;
-      if (row.generation !== null) {
-        if (!/^[a-zA-Z0-9_-]{16,100}$/.test(row.generation) || row.enabled !== 0 && row.enabled !== 1 || ![30, 90, 365].includes(row.retention_days ?? 0) || typeof row.encrypted !== 'string' || row.encrypted.length > 1_500_000) throw failed();
-        record = { generation: row.generation, enabled: row.enabled === 1, retentionDays: row.retention_days as WalletHistoryDays, encrypted: row.encrypted };
-      }
-      return { epoch: row.history_epoch, scopes, record };
-    },
+    load,
     async save(user, characterId, expected, record, requireGrant) {
       // Epoch survives normal refresh, but changes on reconnect. A history
       // generation changes on every mutation, including disable and erasure.

@@ -82,13 +82,21 @@ export function inventoryAnalyticsResponse(value: unknown, input: InventoryAnaly
       result.status !== (kind === 'complete_returned_list' && result.freshness.state === 'fresh' && summary.unmappedTypeRecords === 0 ? 'ready' : 'partial')) throw invalid();
   if (types.some(row => row.records === 0 || row.singletonRecords > row.records || row.blueprintCopyRecords + row.blueprintCopyUnknownRecords > row.records || (row.groupId === null) !== (row.categoryId === null) || row.groupId === null && (row.name !== `Type ${row.typeId}` || row.groupName !== 'Unmapped group' || row.categoryName !== 'Unmapped category')) ||
       result.locations.some(row => row.records === 0 || row.typeCount === 0 || row.typeCount > Math.min(types.length, row.records))) throw invalid();
-  if (result.categories.some(row => {
-    const members = types.filter(type => type.categoryId === row.categoryId);
-    return !members.length || members.length !== row.typeCount || members.reduce((sum, type) => sum + type.records, 0) !== row.records || members.some(type => type.categoryName !== row.name);
-  }) || result.groups.some(row => {
-    const members = types.filter(type => type.groupId === row.groupId);
-    return !members.length || members.length !== row.typeCount || members.reduce((sum, type) => sum + type.records, 0) !== row.records || members.some(type => type.groupName !== row.name || type.categoryId !== row.categoryId || type.categoryName !== row.categoryName);
-  })) throw invalid();
+  const categories = new Map(result.categories.map(row => [row.categoryId, { row, members: 0, records: 0 }]));
+  const groups = new Map(result.groups.map(row => [row.groupId, { row, members: 0, records: 0 }]));
+  for (const type of types) {
+    const category = categories.get(type.categoryId), group = groups.get(type.groupId);
+    if (!category || !group || category.row.name !== type.categoryName || group.row.name !== type.groupName ||
+        group.row.categoryId !== type.categoryId || group.row.categoryName !== type.categoryName) throw invalid();
+    category.members++; category.records += type.records;
+    group.members++; group.records += type.records;
+  }
+  for (const { row, members, records } of categories.values()) {
+    if (!members || members !== row.typeCount || records !== row.records) throw invalid();
+  }
+  for (const { row, members, records } of groups.values()) {
+    if (!members || members !== row.typeCount || records !== row.records) throw invalid();
+  }
   return result;
 }
 export function industryAnalyticsResponse(value: unknown, input: IndustryAnalyticsArgs): IndustryAnalytics {

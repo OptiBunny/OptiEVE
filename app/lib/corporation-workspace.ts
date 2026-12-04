@@ -54,12 +54,12 @@ function rows(value: unknown, key: string, maximum = 10000): Record<string, unkn
 function args(value: unknown): CorporationWorkspaceRequest {
   const error = () => { throw new EveError('Choose one connected character and a supported corporation workspace view.'); };
   if (!record(value) || !Object.hasOwn(value, 'characterId') || !integer(value.characterId, 1) || !Object.hasOwn(value, 'view') || typeof value.view !== 'string' || !Object.hasOwn(scopes, value.view)) return error();
-  const extra = value.view === 'contract_bids' ? ['contractId', 'page', 'offset'] : pagedViews.includes(value.view) ? ['page', 'offset'] : value.view === 'asset_detail' ? ['itemId', 'page'] : value.view === 'facilities' ? ['offset'] : value.view === 'projects' || value.view === 'freelance_jobs' ? ['after'] : value.view === 'contract_items' ? ['contractId', 'offset'] : value.view === 'project' ? ['projectId'] : [];
+  const extra = value.view === 'contract_bids' ? ['contractId', 'page', 'offset'] : pagedViews.includes(value.view) ? ['page', 'offset'] : value.view === 'asset_detail' ? ['itemId', 'page'] : value.view === 'facilities' ? ['offset'] : value.view === 'projects' || value.view === 'freelance_jobs' ? ['before', 'after'] : value.view === 'contract_items' ? ['contractId', 'offset'] : value.view === 'project' ? ['projectId'] : [];
   if (Object.keys(value).some(key => !['characterId', 'view', 'includeNames', ...extra].includes(key))) return error();
   if (value.includeNames !== undefined && typeof value.includeNames !== 'boolean') return error();
   if (value.page !== undefined && (!integer(value.page, 1) || value.page > 500)) return error();
   if (value.offset !== undefined && (!integer(value.offset) || value.offset > 9900 || value.offset % 100 !== 0)) return error();
-  if (value.after !== undefined && !cursor(value.after)) return error();
+  if (value.before !== undefined && (!cursor(value.before) || value.after !== undefined) || value.after !== undefined && !cursor(value.after)) return error();
   if ((value.view === 'contract_items' || value.view === 'contract_bids') && (!Object.hasOwn(value, 'contractId') || !integer(value.contractId, 1))) return error();
   if (value.view === 'project' && (!Object.hasOwn(value, 'projectId') || !uuid(value.projectId))) return error();
   if (value.view === 'asset_detail' && (!Object.hasOwn(value, 'itemId') || !integer(value.itemId, 1) || !Object.hasOwn(value, 'page') || !integer(value.page, 1))) return error();
@@ -71,7 +71,7 @@ function args(value: unknown): CorporationWorkspaceRequest {
   if (value.view === 'facilities') return { ...selected, view: 'facilities', offset: (value.offset as number | undefined) ?? 0 };
   if (value.view === 'contract_items') return { ...selected, view: 'contract_items', contractId: value.contractId as number, offset: (value.offset as number | undefined) ?? 0 };
   if (value.view === 'contract_bids') return { ...selected, view: 'contract_bids', contractId: value.contractId as number, page: (value.page as number | undefined) ?? 1, offset: (value.offset as number | undefined) ?? 0 };
-  if (value.view === 'projects' || value.view === 'freelance_jobs') return { ...selected, view: value.view, ...(value.after === undefined ? {} : { after: value.after as string }) };
+  if (value.view === 'projects' || value.view === 'freelance_jobs') return { ...selected, view: value.view, ...(value.before === undefined ? {} : { before: value.before as string }), ...(value.after === undefined ? {} : { after: value.after as string }) };
   return { ...selected, view: 'project', projectId: (value.projectId as string).toLowerCase() };
 }
 type ReadArgs = { characterId: number; dataset: string; parameters?: Record<string, unknown> };
@@ -101,13 +101,29 @@ function definition(selected: CorporationWorkspaceRequest): ReadArgs {
   if (selected.view === 'contracts' || selected.view === 'order_history' || selected.view === 'blueprints' || selected.view === 'structures' || selected.view === 'assets') return { ...base, dataset: selected.view, parameters: { page: selected.page ?? 1 } };
   if (selected.view === 'asset_detail') return { ...base, dataset: 'assets', parameters: { page: selected.page } };
   if (selected.view === 'facilities') return { ...base, dataset: 'facilities' };
-  if (selected.view === 'projects') return { ...base, dataset: 'projects', parameters: { limit: 100, state: 'Active', ...(selected.after === undefined ? {} : { after: selected.after }) } };
+  if (selected.view === 'projects' || selected.view === 'freelance_jobs') {
+    const parameters: Record<string, unknown> = { limit: 100 };
+    if (selected.view === 'projects') parameters.state = 'Active';
+    if (selected.before !== undefined) parameters.before = selected.before;
+    if (selected.after !== undefined) parameters.after = selected.after;
+    return { ...base, dataset: selected.view, parameters };
+  }
   if (selected.view === 'extractions') return { ...base, dataset: 'mining_extractions', parameters: { page: selected.page ?? 1 } };
-  if (selected.view === 'freelance_jobs') return { ...base, dataset: 'freelance_jobs', parameters: { limit: 100, ...(selected.after === undefined ? {} : { after: selected.after }) } };
   if (selected.view === 'contract_items') return { ...base, dataset: 'contract_items', parameters: { contractId: selected.contractId } };
   if (selected.view === 'contract_bids') return { ...base, dataset: 'contract_bids', parameters: { contractId: selected.contractId, page: selected.page ?? 1 } };
   return { ...base, dataset: 'project', parameters: { projectId: selected.projectId } };
 }
+// ESI starts with the latest records. Only an explicit forward request follows updates.
+function nextCursorBatch(selected: Extract<CorporationWorkspaceRequest, { view: 'projects' | 'freelance_jobs' }>, pagination: unknown, rowCount: number): CorporationWorkspaceRequest | null {
+  if (!record(pagination) || pagination.kind !== 'cursor') return invalid();
+  for (const token of [pagination.before, pagination.after]) if (token != null && !cursor(token)) return invalid();
+  const direction = selected.after === undefined ? 'before' : 'after';
+  const token = pagination[direction];
+  if (!rowCount || token == null) return null;
+  if (!cursor(token) || token === selected[direction]) return invalid();
+  return { ...selected, [direction]: token };
+}
+
 function pageTable(selected: SlicedRequest, all: CorporationWorkspaceRow[], pagination: unknown): Pick<Table, 'rows' | 'coverage' | 'next' | 'message'> {
   const offset = selected.offset ?? 0;
   const label = selected.view === 'contract_items' ? 'items for this contract' : selected.view === 'contract_bids' ? 'bids for this contract' : selected.view === 'order_history' ? 'historical orders' : selected.view;
@@ -359,18 +375,14 @@ function table(selected: CorporationWorkspaceRequest, data: unknown, pagination:
     return { ...portion, columns: [{ key: 'structure', label: 'Structure ID' }, { key: 'moon', label: 'Moon ID' }, { key: 'start', label: 'Extraction started (UTC)', unit: 'datetime' }, { key: 'arrival', label: 'Chunk arrival (UTC)', unit: 'datetime' }, { key: 'decay', label: 'Natural fracture (UTC)', unit: 'datetime' }, { key: 'phase', label: 'Schedule at load' }], message: `${portion.message} These are cached schedules classified at load time. Arrival is when a chunk can be fractured; natural fracture is its automatic fracture time if it was not fractured earlier. Neither date proves ore availability, mining yield or depletion. No observer history, miner identities, ore volumes or values are requested. Station Manager access is required.` };
   }
   if (selected.view === 'freelance_jobs') {
-    if (!record(pagination) || pagination.kind !== 'cursor') return invalid();
-    for (const key of ['after', 'before']) if (pagination[key] !== null && pagination[key] !== undefined && !cursor(pagination[key])) return invalid();
-    const after = pagination.after === null || pagination.after === undefined ? null : pagination.after !== selected.after ? pagination.after as string : invalid();
     const all = freelanceRows(data, 100).map(row => ({ id: row.id, cells: { name: row.name, state: row.state, current: row.current, desired: row.desired, initialReward: row.initialReward ?? 'Not reported', remainingReward: row.remainingReward ?? 'Not reported', lastModified: row.lastModified } }));
-    return { columns: [{ key: 'name', label: 'Freelance job' }, { key: 'state', label: 'Provider state' }, { key: 'current', label: 'Job progress', unit: 'count' }, { key: 'desired', label: 'Job target', unit: 'count' }, { key: 'initialReward', label: 'Initial reward reserve (ISK)' }, { key: 'remainingReward', label: 'Remaining reward reserve (ISK)' }, { key: 'lastModified', label: 'Job updated (UTC)', unit: 'datetime' }], rows: all, coverage: 'unknown', next: after ? { ...selected, after } : null, message: `One corporation freelance-job batch (${all.length} returned). Full coverage is unknown even when no next cursor is supplied. Progress uses each job’s configured units, not the selected character’s contribution; different objectives are not added together. Reward reserves are budgets, not earned, claimable or paid rewards or profit. Missing rewards stay unavailable. Descriptions, creator identities and participant lists are omitted; no participation details are requested. Project Manager access is required.` };
+    return { columns: [{ key: 'name', label: 'Freelance job' }, { key: 'state', label: 'Provider state' }, { key: 'current', label: 'Job progress', unit: 'count' }, { key: 'desired', label: 'Job target', unit: 'count' }, { key: 'initialReward', label: 'Initial reward reserve (ISK)' }, { key: 'remainingReward', label: 'Remaining reward reserve (ISK)' }, { key: 'lastModified', label: 'Job updated (UTC)', unit: 'datetime' }], rows: all, coverage: 'unknown', next: nextCursorBatch(selected, pagination, all.length), message: `One corporation freelance-job batch (${all.length} returned). Full coverage is unknown even when no next cursor is supplied. Progress uses each job’s configured units, not the selected character’s contribution; different objectives are not added together. Reward reserves are budgets, not earned, claimable or paid rewards or profit. Missing rewards stay unavailable. Descriptions, creator identities and participant lists are omitted; no participation details are requested. Project Manager access is required.` };
   }
   const columns: CorporationWorkspaceColumn[] = [{ key: 'name', label: 'Project' }, { key: 'state', label: 'State' }, { key: 'current', label: 'Reported progress', unit: 'count' }, { key: 'desired', label: 'Target', unit: 'count' }, { key: 'lastModified', label: 'Project updated', unit: 'datetime' }];
   if (selected.view === 'projects') {
-    if (!record(data) || !record(pagination) || pagination.kind !== 'cursor') return invalid();
+    if (!record(data)) return invalid();
     const all = rows(data.projects, 'id', 100).map(row => ({ id: String(row.id).toLowerCase(), cells: projectFields(row), action: { label: 'Load progress', request: { view: 'project', characterId: selected.characterId, projectId: String(row.id).toLowerCase(), ...nameSelection } as CorporationWorkspaceRequest } }));
-    const after = pagination.after === null || pagination.after === undefined ? null : cursor(pagination.after) && pagination.after !== selected.after ? pagination.after : invalid();
-    return { columns, rows: all, coverage: 'unknown', next: after ? { ...selected, after } : null, message: `One active-project batch (${all.length} returned). Full coverage is unknown even when no next cursor is supplied. Progress and targets use each project’s configured units. Individual contribution is loaded only when requested; contributor lists are never fetched.` };
+    return { columns, rows: all, coverage: 'unknown', next: nextCursorBatch(selected, pagination, all.length), message: `One active-project batch (${all.length} returned). Full coverage is unknown even when no next cursor is supplied. Progress and targets use each project’s configured units. Individual contribution is loaded only when requested; contributor lists are never fetched.` };
   }
   if (!record(data) || !uuid(data.id) || data.id.toLowerCase() !== selected.projectId || !record(pagination) || pagination.kind !== 'none' || !record(contribution)) return invalid();
   const cells = { ...projectFields(data), ownContribution: count(contribution.contributed) };

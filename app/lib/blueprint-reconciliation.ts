@@ -196,4 +196,7 @@ export function createBlueprintReconciliationReader(dependencies: Dependencies) 
     return finalize(assets, assetsOnly, relationships, unclassified, nonBlueprints);
   };
 }
-export const readBlueprintReconciliation = createBlueprintReconciliationReader({ connections: listConnections, corporation: readCorporationData });
+export const readBlueprintReconciliation = createBlueprintReconciliationReader({
+  connections: listConnections,
+  corporation: (user, args, signal) => readCorporationData(user, args, signal, { includeCacheTiming: true }),
+});

@@ -5,11 +5,11 @@ export type CorporationWorkspaceRequest = (
   | { view: 'blueprints'; characterId: number; page?: number; offset?: number }
   | { view: 'structures'; characterId: number; page?: number; offset?: number }
   | { view: 'extractions'; characterId: number; page?: number; offset?: number }
-  | { view: 'freelance_jobs'; characterId: number; after?: string }
+  | { view: 'freelance_jobs'; characterId: number; before?: string; after?: string }
   | { view: 'assets'; characterId: number; page?: number; offset?: number }
   | { view: 'asset_detail'; characterId: number; itemId: number; page: number }
   | { view: 'facilities'; characterId: number; offset?: number }
-  | { view: 'projects'; characterId: number; after?: string }
+  | { view: 'projects'; characterId: number; before?: string; after?: string }
   | { view: 'contract_items'; characterId: number; contractId: number; offset?: number }
   | { view: 'contract_bids'; characterId: number; contractId: number; page?: number; offset?: number }
   | { view: 'project'; characterId: number; projectId: string }
