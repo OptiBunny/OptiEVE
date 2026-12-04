@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
-import { blueprintCollectionProgress, blueprintCollectionResponse } from './blueprint-collection-client';
+import { blueprintCollectionProgress, blueprintCollectionResponse, readBlueprintStreamLines } from './blueprint-collection-client';
 import type { BlueprintCollectionProgress } from './blueprint-collection-types';
 import type { BlueprintAssetStage, BlueprintReconciliation, BlueprintReconciliationArgs, BlueprintReconciliationProgress } from './blueprint-reconciliation-types';
 
@@ -121,8 +121,8 @@ export async function blueprintReconciliationRequest(input: BlueprintReconciliat
     if (!response.ok) throw safeError(response.status);
     if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/x-ndjson' || !response.body) throw invalid();
     reader = response.body.getReader();
-    const decoder = new TextDecoder('utf-8', { fatal: true }), encoder = new TextEncoder();
-    let received = 0, buffer = '', progressCount = 0, previous: BlueprintReconciliationProgress | undefined, result: BlueprintReconciliation | undefined;
+    const encoder = new TextEncoder();
+    let progressCount = 0, previous: BlueprintReconciliationProgress | undefined, result: BlueprintReconciliation | undefined;
     function line(value: string) {
       controller.signal.throwIfAborted();
       if (result) throw invalid();
@@ -142,16 +142,7 @@ export async function blueprintReconciliationRequest(input: BlueprintReconciliat
         if (previous.phase === 'blueprints' && result.assets.coverage.pagesRead > 0) throw invalid();
       }
     }
-    while (true) {
-      const chunk = await abortable(() => reader!.read(), controller.signal);
-      if (chunk.done) { buffer += decoder.decode(); break; }
-      received += chunk.value.byteLength; if (received > 17 * 1024 * 1024) throw invalid();
-      buffer += decoder.decode(chunk.value, { stream: true });
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) !== -1) { const value = buffer.slice(0, newline).replace(/\r$/, ''); buffer = buffer.slice(newline + 1); line(value); }
-      if (buffer.length > 16 * 1024 * 1024) throw invalid();
-    }
-    if (buffer) line(buffer.replace(/\r$/, ''));
+    await readBlueprintStreamLines(reader, controller.signal, line, invalid);
     controller.signal.throwIfAborted(); if (!result) throw invalid(); return result;
   } catch (error) {
     const cancelled = controller.signal.aborted; controller.abort();

@@ -214,11 +214,14 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
   async function book(args: ManufacturingQuoteInput & { maxPages: number }, signal: AbortSignal): Promise<Book> {
     const key = `${args.regionId}:${args.typeId}:${args.side}:${args.maxPages}`;
     if (!bookCache.has(key)) bookCache.set(key, (async () => {
-      const orders: Order[] = [], sources: ManufacturingPublicSource[] = [], seen = new Set<number>(); let pages: number | null = null, changed = false, pagesRead = 0;
+      const orders: Order[] = [], sources: ManufacturingPublicSource[] = [], seen = new Set<number>(); let pages: number | null = null, lastModified: string | null = null, changed = false, pagesRead = 0;
       for (let page = 1; page <= args.maxPages; page++) {
         const response = await get(`/markets/${args.regionId}/orders?type_id=${args.typeId}&order_type=${args.side === 'buy_materials' ? 'sell' : 'buy'}&page=${page}`, signal);
         if (!Array.isArray(response.data) || response.data.length > 10000 || orders.length + response.data.length > 20000) return fail('The selected market book exceeded the safe record limit.');
         sources.push(response.source); pagesRead++;
+        const modified = response.source.lastModified;
+        if (modified !== null && lastModified !== null && modified !== lastModified) changed = true;
+        lastModified ??= modified;
         if (page === 1) pages = response.pages; else if (pages !== response.pages) changed = true;
         for (const row of response.data) {
           if (!record(row) || !integer(row.order_id, 1) || seen.has(row.order_id) || row.type_id !== args.typeId || row.is_buy_order !== (args.side === 'sell_output') ||

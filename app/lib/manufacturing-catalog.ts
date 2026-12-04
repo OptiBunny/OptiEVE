@@ -37,15 +37,27 @@ const record = (value: unknown): value is Record<string, unknown> => value !== n
 const integer = (value: unknown, minimum = 1, maximum = Number.MAX_SAFE_INTEGER): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum;
 export class ManufacturingCatalogError extends Error {}
 const invalid = (): never => { throw new ManufacturingCatalogError('Choose one blueprint or product type ID, or a bounded public item search.'); };
-const groups = new Map(catalog.groups.map(row => [row[0], row]));
-const categories = new Map(catalog.categories.map(row => [row[0], row[1]]));
-const blueprints = new Map(catalog.recipes.map(recipe => [recipe.blueprintTypeId, recipe]));
-const productRecipes = new Map<number, ManufacturingRecipe[]>();
-for (const recipe of catalog.recipes) for (const product of recipe.products) {
-  const recipes = productRecipes.get(product.typeId) ?? [];
-  recipes.push(recipe); productRecipes.set(product.typeId, recipes);
+function buildIndexes() {
+  const groups = new Map(catalog.groups.map(row => [row[0], row]));
+  const categories = new Map(catalog.categories.map(row => [row[0], row[1]]));
+  const blueprints = new Map(catalog.recipes.map(recipe => [recipe.blueprintTypeId, recipe]));
+  const productRecipes = new Map<number, ManufacturingRecipe[]>();
+  for (const recipe of catalog.recipes) for (const product of recipe.products) {
+    const recipes = productRecipes.get(product.typeId) ?? [];
+    recipes.push(recipe); productRecipes.set(product.typeId, recipes);
+  }
+  const items = new Map<number, CatalogData['items'][number]>();
+  const manufacturableItems: CatalogData['items'] = [];
+  for (const row of catalog.items) {
+    items.set(row[0], row);
+    if (productRecipes.has(row[0])) manufacturableItems.push(row);
+  }
+  return { groups, categories, blueprints, productRecipes, items, manufacturableItems };
 }
-const items = new Map(catalog.items.map(row => [row[0], row]));
+let cachedIndexes: ReturnType<typeof buildIndexes> | undefined;
+function getIndexes() {
+  return cachedIndexes ??= buildIndexes();
+}
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const staticFreshness = 'This is a pinned public SDE snapshot, not a live recipe query. Check catalog status before a manufacturing assessment; a newer build or an unavailable freshness check must remain visible.';
 
@@ -54,6 +66,7 @@ export function getCatalogProvenance(): ManufacturingCatalogProvenance {
 }
 export function findPublishedManufacturingItem(typeId: number): ManufacturingItem | null {
   if (!integer(typeId)) return invalid();
+  const { items, groups, categories, productRecipes } = getIndexes();
   const row = items.get(typeId); if (!row) return null;
   const group = groups.get(row[2])!;
   return { typeId: row[0], name: row[1], groupId: row[2], groupName: group[1], categoryId: group[2], categoryName: categories.get(group[2])!, volumeM3: row[3], marketGroupId: row[4], manufacturingBlueprintTypeIds: (productRecipes.get(typeId) ?? []).map(recipe => recipe.blueprintTypeId) };
@@ -64,6 +77,7 @@ export function lookupManufacturingRecipes(input: unknown) {
       Number(Object.hasOwn(input, 'blueprintTypeId')) + Number(Object.hasOwn(input, 'productTypeId')) !== 1) return invalid();
   const byBlueprint = Object.hasOwn(input, 'blueprintTypeId'), id = byBlueprint ? input.blueprintTypeId : input.productTypeId;
   if (!integer(id)) return invalid();
+  const { blueprints, productRecipes } = getIndexes();
   const recipe = byBlueprint ? blueprints.get(id) : undefined;
   const recipes = byBlueprint ? recipe ? [recipe] : [] : productRecipes.get(id) ?? [];
   return {
@@ -82,11 +96,16 @@ export function searchManufacturingItems(input: unknown) {
       input.limit !== undefined && !integer(input.limit, 1, 50) || input.offset !== undefined && !integer(input.offset, 0, 100000) ||
       input.manufacturableOnly !== undefined && typeof input.manufacturableOnly !== 'boolean') return invalid();
   const query = input.query.trim().toLocaleLowerCase('en'), limit = input.limit as number | undefined ?? 20, offset = input.offset as number | undefined ?? 0;
-  const matches = catalog.items.filter(row => row[1].toLocaleLowerCase('en').includes(query) && (input.manufacturableOnly !== true || productRecipes.has(row[0])));
-  const score = (value: string) => value === query ? 0 : value.startsWith(query) ? 1 : 2;
-  matches.sort((a, b) => score(a[1].toLocaleLowerCase('en')) - score(b[1].toLocaleLowerCase('en')) || a[1].localeCompare(b[1], 'en') || a[0] - b[0]);
+  const matches: { typeId: number; name: string; rank: number }[] = [];
+  const candidates = input.manufacturableOnly === true ? getIndexes().manufacturableItems : catalog.items;
+  for (const [typeId, name] of candidates) {
+    const folded = name.toLocaleLowerCase('en');
+    const position = folded.indexOf(query);
+    if (position !== -1) matches.push({ typeId, name, rank: folded === query ? 0 : position === 0 ? 1 : 2 });
+  }
+  matches.sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name, 'en') || a.typeId - b.typeId);
   const selected = matches.slice(offset, offset + limit);
-  return { query: input.query.trim(), items: selected.map(row => findPublishedManufacturingItem(row[0])!), totalMatches: matches.length, offset, limit, nextOffset: offset + selected.length < matches.length ? offset + selected.length : null, provenance: getCatalogProvenance(), freshness: staticFreshness, coverage: 'English names of published inventory types in the pinned SDE; not private assets or player-authored item names.' };
+  return { query: input.query.trim(), items: selected.map(row => findPublishedManufacturingItem(row.typeId)!), totalMatches: matches.length, offset, limit, nextOffset: offset + selected.length < matches.length ? offset + selected.length : null, provenance: getCatalogProvenance(), freshness: staticFreshness, coverage: 'English names of published inventory types in the pinned SDE; not private assets or player-authored item names.' };
 }
 
 type StatusDependencies = { fetch?: typeof fetch; now?: () => number };

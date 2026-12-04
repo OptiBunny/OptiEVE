@@ -84,7 +84,7 @@ export default function CorporationPanel({ characters, openConnections, initialC
         <h4 id="project-objective-heading">Project objective</h4>
         <dl>{result.details.map(detail => <div key={detail.label}><dt>{detail.label}</dt><dd>{String(detail.value)}</dd></div>)}</dl>
       </section>}
-      {result.next && <button className="button secondary workspace-next" onClick={() => void load(result.next!, current ? [...trail, current] : trail)}>Load next batch →</button>}
+      {result.next && <button className="button secondary workspace-next" onClick={() => void load(result.next!, current ? [...trail, current] : trail)}>{'before' in result.next ? 'Load older batch →' : 'Load next batch →'}</button>}
       <details className="overview-freshness"><summary>Coverage &amp; freshness</summary><p>Coverage: {result.coverage}. Batches are fetched separately and can change between requests. A recent fetch can still contain cached EVE data.</p>{result.sources.map(source => <div key={source.dataset}><p>{source.dataset.replaceAll('_', ' ')}: fetched {time(source.retrievedAt)}{source.cacheExpires ? ` · ESI cache expiry ${time(source.cacheExpires)}` : ''}</p><p>Required read permission: <code>{source.scope}</code></p></div>)}{result.sources.length === 0 && <p>Required read permission: <code>{result.scope}</code></p>}</details>
     </article>}
   </section>;

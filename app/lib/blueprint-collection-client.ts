@@ -99,6 +99,27 @@ async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promis
   try { const result = await Promise.race([work(), interrupted]); signal.throwIfAborted(); return result; }
   finally { signal.removeEventListener('abort', cancel); }
 }
+export async function readBlueprintStreamLines(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal, line: (value: string) => void, invalidResponse: () => Error) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let received = 0, pending = '';
+  while (true) {
+    const chunk = await abortable(() => reader.read(), signal);
+    if (chunk.done) { pending += decoder.decode(); break; }
+    received += chunk.value.byteLength;
+    if (received > 17 * 1024 * 1024) throw invalidResponse();
+    // A large result spans many chunks. Search each new chunk once.
+    const decoded = decoder.decode(chunk.value, { stream: true });
+    let start = 0, newline: number;
+    while ((newline = decoded.indexOf('\n', start)) !== -1) {
+      line((pending + decoded.slice(start, newline)).replace(/\r$/, ''));
+      pending = '';
+      start = newline + 1;
+    }
+    pending += decoded.slice(start);
+    if (pending.length > 16 * 1024 * 1024) throw invalidResponse();
+  }
+  if (pending) line(pending.replace(/\r$/, ''));
+}
 const errorEvent = z.strictObject({ type: z.literal('error'), message: text, status: z.union([z.literal(400), z.literal(401), z.literal(403), z.literal(404), z.literal(409), z.literal(413), z.literal(429), z.literal(500), z.literal(502), z.literal(504)]) });
 const progressEvent = z.strictObject({ type: z.literal('progress'), progress: z.unknown() });
 const resultEvent = z.strictObject({ type: z.literal('result'), result: z.unknown() });
@@ -113,8 +134,8 @@ export async function blueprintCollectionRequest(input: BlueprintCollectionArgs,
     if (!response.ok) throw safeError(response.status);
     if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/x-ndjson' || !response.body) throw invalid();
     reader = response.body.getReader();
-    const decoder = new TextDecoder('utf-8', { fatal: true }), encoder = new TextEncoder();
-    let received = 0, buffer = '', progressCount = 0, previous: BlueprintCollectionProgress | undefined, result: BlueprintCollection | undefined;
+    const encoder = new TextEncoder();
+    let progressCount = 0, previous: BlueprintCollectionProgress | undefined, result: BlueprintCollection | undefined;
     function line(value: string) {
       controller.signal.throwIfAborted();
       if (result) throw invalid();
@@ -131,16 +152,7 @@ export async function blueprintCollectionRequest(input: BlueprintCollectionArgs,
       result = blueprintCollectionResponse(terminal.data.result, input);
       if (previous && (previous.pagesRead > result.coverage.pagesRead || previous.rowsReceived > result.coverage.rowsReceived || previous.uniqueRecords > result.coverage.uniqueRecords || previous.duplicateRecords > result.coverage.duplicateRecords || previous.pagesExpected !== null && previous.pagesExpected !== result.coverage.pagesExpected)) throw invalid();
     }
-    while (true) {
-      const chunk = await abortable(() => reader!.read(), controller.signal);
-      if (chunk.done) { buffer += decoder.decode(); break; }
-      received += chunk.value.byteLength; if (received > 17 * 1024 * 1024) throw invalid();
-      buffer += decoder.decode(chunk.value, { stream: true });
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) !== -1) { const value = buffer.slice(0, newline).replace(/\r$/, ''); buffer = buffer.slice(newline + 1); line(value); }
-      if (buffer.length > 16 * 1024 * 1024) throw invalid();
-    }
-    if (buffer) line(buffer.replace(/\r$/, ''));
+    await readBlueprintStreamLines(reader, controller.signal, line, invalid);
     controller.signal.throwIfAborted(); if (!result) throw invalid(); return result;
   } catch (error) {
     const cancelled = controller.signal.aborted;

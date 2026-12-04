@@ -264,10 +264,17 @@ export function createManufacturingAssessment(deps: ManufacturingAssessmentDepen
       return value;
     }
     async function pages(entity: 'character' | 'corporation', dataset: 'assets' | 'orders', legacy = false) {
-      const rows: Record<string, unknown>[] = [], seen = new Set<number>(); let totalPages: number | null = null;
+      const rows: Record<string, unknown>[] = [], seen = new Set<number>();
+      let totalPages: number | null = null, lastModified: number | null = null;
       for (let page = 1; page <= (args.maxPrivatePages ?? 3); page++) {
         const envelope = await read(entity, dataset, page, legacy);
         if (!envelope || !Array.isArray(envelope.data) || envelope.data.length > 10000 || rows.length + envelope.data.length > 50000 || !privateFresh(entity, dataset)) return { rows: [], complete: false };
+        const modified = manufacturingExpiryTime(envelope.lastModified);
+        if (modified !== null && lastModified !== null && modified !== lastModified) {
+          issues.push(`${entity} ${dataset} changed between pages. Reload the assessment for current data.`);
+          return { rows: [], complete: false };
+        }
+        lastModified ??= modified;
         for (const row of envelope.data) {
           const key = dataset === 'assets' ? 'item_id' : 'order_id';
           if (!record(row) || !integer(row[key], 1) || seen.has(row[key])) return { rows: [], complete: false };

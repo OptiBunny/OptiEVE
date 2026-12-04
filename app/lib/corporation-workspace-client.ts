@@ -18,11 +18,12 @@ const newViewColumns: Record<string, string[]> = {
 const reward = (value: unknown) => value === 'Not reported' || typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
 function request(value: unknown, characterId: number): value is CorporationWorkspaceRequest {
   if (!record(value) || !Object.hasOwn(value, 'characterId') || !Object.hasOwn(value, 'view') || value.characterId !== characterId || !id(value.characterId)) return false;
-  const keys: Record<string, string[]> = { wallets: [], contracts: ['page', 'offset'], projects: ['after'], contract_items: ['contractId', 'offset'], contract_bids: ['contractId', 'page', 'offset'], project: ['projectId'], order_history: ['page', 'offset'], blueprints: ['page', 'offset'], facilities: ['offset'], structures: ['page', 'offset'], assets: ['page', 'offset'], asset_detail: ['itemId', 'page'], extractions: ['page', 'offset'], freelance_jobs: ['after'] };
+  const keys: Record<string, string[]> = { wallets: [], contracts: ['page', 'offset'], projects: ['before', 'after'], contract_items: ['contractId', 'offset'], contract_bids: ['contractId', 'page', 'offset'], project: ['projectId'], order_history: ['page', 'offset'], blueprints: ['page', 'offset'], facilities: ['offset'], structures: ['page', 'offset'], assets: ['page', 'offset'], asset_detail: ['itemId', 'page'], extractions: ['page', 'offset'], freelance_jobs: ['before', 'after'] };
   if (typeof value.view !== 'string' || !Object.hasOwn(keys, value.view) || Object.keys(value).some(key => !['view', 'characterId', 'includeNames', ...keys[value.view as string]].includes(key))) return false;
   if (value.includeNames !== undefined && typeof value.includeNames !== 'boolean') return false;
   return (value.page === undefined || integer(value.page, 1, 500)) && (value.offset === undefined || integer(value.offset, 0, 9900) && (value.offset as number) % 100 === 0) &&
-    (value.after === undefined || typeof value.after === 'string' && value.after.length > 0 && value.after.length <= 512 && !/[\s\x00-\x1f\x7f]/.test(value.after)) &&
+    (value.before === undefined || value.after === undefined) &&
+    [value.before, value.after].every(token => token === undefined || typeof token === 'string' && token.length > 0 && token.length <= 512 && !/[\s\x00-\x1f\x7f]/.test(token)) &&
     (!['contract_items', 'contract_bids'].includes(value.view) || Object.hasOwn(value, 'contractId') && id(value.contractId)) &&
     (value.view !== 'project' || Object.hasOwn(value, 'projectId') && uuid(value.projectId)) &&
     (value.view !== 'asset_detail' || Object.hasOwn(value, 'itemId') && Object.hasOwn(value, 'page') && id(value.itemId) && integer(value.page, 1, 500));
@@ -95,7 +96,8 @@ export function corporationWorkspaceResponse(value: unknown, args: CorporationWo
       (args.view === 'extractions' && (value.next.view !== 'extractions' ||
         !((value.next.page ?? 1) === (args.page ?? 1) && (value.next.offset ?? 0) === (args.offset ?? 0) + 100 ||
           (value.next.page ?? 1) === (args.page ?? 1) + 1 && (value.next.offset ?? 0) === 0))) ||
-      (args.view === 'freelance_jobs' && (value.next.view !== 'freelance_jobs' || !value.next.after || value.next.after === args.after)) ||
+      ((args.view === 'freelance_jobs' || args.view === 'projects') && (value.next.view !== args.view || !value.rows.length ||
+        (args.after === undefined ? !value.next.before || value.next.before === args.before : !value.next.after || value.next.after === args.after))) ||
       (args.view === 'contract_items' && (value.next.view !== 'contract_items' || value.next.contractId !== args.contractId)) ||
       (args.view === 'contract_bids' && (value.next.view !== 'contract_bids' || value.next.contractId !== args.contractId ||
         !((value.next.page ?? 1) === (args.page ?? 1) && (value.next.offset ?? 0) === (args.offset ?? 0) + 100 ||

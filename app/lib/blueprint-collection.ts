@@ -209,4 +209,7 @@ export function createBlueprintCollectionReader(dependencies: Dependencies) {
     };
   };
 }
-export const readBlueprintCollection = createBlueprintCollectionReader({ connections: listConnections, corporation: readCorporationData });
+export const readBlueprintCollection = createBlueprintCollectionReader({
+  connections: listConnections,
+  corporation: (user, args, signal) => readCorporationData(user, args, signal, { includeCacheTiming: true }),
+});
