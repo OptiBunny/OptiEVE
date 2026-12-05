@@ -60,6 +60,7 @@ export function historicalOrdersResponse(value: unknown, args: HistoricalOrdersA
   if (types.length !== used.size || types.some((type, index) => !used.has(type.typeId) ||
       (index > 0 && types[index-1].typeId >= type.typeId) || (!type.mapped && type.name !== 'Type ' + type.typeId))) throw invalid();
   let buy = 0, cancelled = 0, expired = 0;
+  if (orders.length && Date.parse(orders[0].issuedAt) > Date.parse(freshness.retrievedAt) + 60000) throw invalid();
   for (const [index, order] of orders.entries()) {
     if (order.row !== index + 1 || order.remainingQuantity > order.originalQuantity || (index > 0 && orders[index-1].issuedAt < order.issuedAt)) throw invalid();
     if (order.side === 'buy') buy++;
