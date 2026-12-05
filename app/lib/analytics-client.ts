@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
-import type { CharacterAnalytics, CharacterAnalyticsRequest, CharacterSkillsAnalytics } from './character-analytics-types';
+import type { CharacterAnalytics, CharacterAnalyticsRequest, CharacterSkillGroup, CharacterSkillsAnalytics } from './character-analytics-types';
 import type { WalletAnalytics, WalletAnalyticsArgs, WalletActivityBucket, WalletActivityTotals } from './wallet-analytics-types';
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
@@ -53,16 +53,31 @@ const walletSchema = z.strictObject({
 });
 const invalid = () => new ConnectionResponseError('The analytics service returned an incomplete response. Refresh and try again.');
 function skillSummariesMatch(value: CharacterSkillsAnalytics): boolean {
-  if (value.reportedSkillSp !== value.skills.reduce((sum, row) => sum + row.skillpoints, 0) ||
-      value.trainedSkillCount !== value.skills.filter(row => row.trainedLevel > 0).length ||
-      value.activeSkillCount !== value.skills.filter(row => row.activeLevel > 0).length ||
-      value.reducedActiveSkillCount !== value.skills.filter(row => row.activeLevel < row.trainedLevel).length ||
-      value.boostedActiveSkillCount !== value.skills.filter(row => row.activeLevel > row.trainedLevel).length) return false;
-  if (value.levelDistribution.some(row => row.trainedCount !== value.skills.filter(skill => skill.trainedLevel === row.level).length || row.activeCount !== value.skills.filter(skill => skill.activeLevel === row.level).length)) return false;
-  return value.groups.every(group => {
-    const members = value.skills.filter(skill => skill.groupId === group.groupId);
-    return members.length > 0 && members.length === group.skillCount && members.every(skill => skill.groupName === group.name) && members.reduce((sum, skill) => sum + skill.skillpoints, 0) === group.skillpoints;
-  });
+  const groups = new Map<number | null, CharacterSkillGroup>();
+  const trained = [0, 0, 0, 0, 0, 0], active = [0, 0, 0, 0, 0, 0];
+  let reportedSp = 0, reduced = 0, boosted = 0;
+  for (const skill of value.skills) {
+    reportedSp += skill.skillpoints;
+    trained[skill.trainedLevel]++;
+    active[skill.activeLevel]++;
+    if (skill.activeLevel < skill.trainedLevel) reduced++;
+    if (skill.activeLevel > skill.trainedLevel) boosted++;
+    const group = groups.get(skill.groupId);
+    if (group) {
+      if (group.name !== skill.groupName) return false;
+      group.skillCount++;
+      group.skillpoints += skill.skillpoints;
+    } else {
+      groups.set(skill.groupId, { groupId: skill.groupId, name: skill.groupName, skillCount: 1, skillpoints: skill.skillpoints });
+    }
+  }
+  return value.reportedSkillSp === reportedSp && value.trainedSkillCount === value.skillCount - trained[0] &&
+    value.activeSkillCount === value.skillCount - active[0] && value.reducedActiveSkillCount === reduced && value.boostedActiveSkillCount === boosted &&
+    value.levelDistribution.every(row => row.trainedCount === trained[row.level] && row.activeCount === active[row.level]) &&
+    value.groups.length === groups.size && value.groups.every(row => {
+      const expected = groups.get(row.groupId);
+      return expected !== undefined && expected.name === row.name && expected.skillCount === row.skillCount && expected.skillpoints === row.skillpoints;
+    });
 }
 export function characterAnalyticsResponse(value: unknown, args: CharacterAnalyticsRequest): CharacterAnalytics {
   const parsed = characterSchema.safeParse(value);
@@ -151,10 +166,13 @@ export function walletAnalyticsResponse(value: unknown, args: WalletAnalyticsArg
   }
   const total = { ...coverage, totals: result.totals }, more = coverage.pages === null ? null : coverage.page < coverage.pages;
   const kind = coverage.pages === null ? 'unknown' : coverage.page === 1 && coverage.pages === 1 ? 'complete_returned_window' : 'partial';
-  const expectedFreshness = result.freshness.retrievedAt === null || Date.parse(result.freshness.retrievedAt) > Date.parse(result.generatedAt) || result.freshness.cacheExpires === null ? 'unknown' : Date.parse(result.freshness.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh';
+  if (result.freshness.retrievedAt === null) throw invalid();
+  const received = Date.parse(result.freshness.retrievedAt), generated = Date.parse(result.generatedAt);
+  if (received > generated + 60000 || coverage.latest !== null && Date.parse(coverage.latest) > received + 60000) throw invalid();
+  const expectedFreshness = received > generated || result.freshness.cacheExpires === null ? 'unknown' : Date.parse(result.freshness.cacheExpires) <= generated ? 'stale' : 'fresh';
   if (!validBucket(total) || !matchingBuckets(result.daily, total) || !matchingBuckets(result.categories, total) || !matchingIntersections(result, total) || result.categories.some(row => row.label !== categoryLabels[row.id]) ||
       coverage.pages !== null && coverage.pages < coverage.page || coverage.nextPage !== (more && coverage.page < 500 ? coverage.page + 1 : null) || coverage.pageLimitReached !== (coverage.page === 500 && more !== false) || coverage.kind !== kind ||
-      result.freshness.retrievedAt === null || result.freshness.state !== expectedFreshness || result.status !== (kind === 'complete_returned_window' && !coverage.missingAmountEntries && expectedFreshness === 'fresh' ? 'ready' : 'partial') ||
+      result.freshness.state !== expectedFreshness || result.status !== (kind === 'complete_returned_window' && !coverage.missingAmountEntries && expectedFreshness === 'fresh' ? 'ready' : 'partial') ||
       result.daily.some((row, index) => index > 0 && row.date <= result.daily[index - 1].date)) throw invalid();
   if (coverage.entries === 0) { if (coverage.earliest !== null || coverage.latest !== null) throw invalid(); }
   else if (coverage.earliest === null || coverage.latest === null || Date.parse(coverage.earliest) > Date.parse(coverage.latest) || new Date(coverage.earliest).toISOString().slice(0, 10) !== result.daily[0]?.date || new Date(coverage.latest).toISOString().slice(0, 10) !== result.daily[result.daily.length - 1]?.date) throw invalid();

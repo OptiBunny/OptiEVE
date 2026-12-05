@@ -150,7 +150,9 @@ function summarize(selected: Selection, result: unknown, now: () => number): Wal
       result.pages !== null && !integer(result.pages) || typeof result.pages === 'number' && result.pages < selected.page ||
       !Array.isArray(result.data) || result.data.length > 2500) return badData();
   const retrievedAt = iso(result.retrievedAt);
-  if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return badData();
+  if (!retrievedAt) return badData();
+  const received = Date.parse(retrievedAt), latestEntry = received + 60000;
+  if (received > now() + 60000) return badData();
   const pages = result.pages as number | null, more = pages === null ? null : selected.page < pages;
   const nextPage = more === true && selected.page < 500 ? selected.page + 1 : null;
   if (result.nextPage !== nextPage || result.pageLimit !== undefined && result.pageLimit !== 500 || result.morePagesAvailable !== undefined && result.morePagesAvailable !== more ||
@@ -161,7 +163,7 @@ function summarize(selected: Selection, result: unknown, now: () => number): Wal
     if (!record(row) || !integer(row.id) || ids.has(row.id) || typeof row.ref_type !== 'string' || !/^[a-z][a-z0-9_]{0,99}$/.test(row.ref_type)) return badData();
     ids.add(row.id);
     const date = iso(row.date);
-    if (!date || Date.parse(date) > Date.parse(retrievedAt) + 60000) return badData();
+    if (!date || Date.parse(date) > latestEntry) return badData();
     const amount = Object.hasOwn(row, 'amount') ? decimal(row.amount) : null;
     earliest = earliest === null || date.localeCompare(earliest) < 0 ? date : earliest;
     latest = latest === null || date.localeCompare(latest) > 0 ? date : latest;
@@ -184,7 +186,8 @@ function summarize(selected: Selection, result: unknown, now: () => number): Wal
       })),
   };
   const completed = now();
-  const summary = project(total), cacheExpires = expiry(result, Date.parse(retrievedAt));
+  if (received > completed + 60000) return badData();
+  const summary = project(total), cacheExpires = expiry(result, received);
   const freshness: WalletAnalytics['freshness'] = {
     state: analyticsCacheFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires,
     lastModified: headerTime(result.lastModified) === null ? null : new Date(headerTime(result.lastModified)!).toISOString(),
