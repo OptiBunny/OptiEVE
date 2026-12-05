@@ -91,6 +91,7 @@ function normalize(value: unknown, selected: Selection, args: CharacterReadArgs,
   const paging = pageEvidence(value.pagination, selected.page);
   const retrievedAt = walletActivityDate(value.retrievedAt);
   if (!retrievedAt) return invalid();
+  const received = Date.parse(retrievedAt), latestIssue = received + 60000;
   const ids = new Set<number>(), types = new Map<number, HistoricalOrderType>();
   const included: HistoricalOrder[] = [];
   let buy = 0, cancelled = 0, expired = 0;
@@ -101,7 +102,7 @@ function normalize(value: unknown, selected: Selection, args: CharacterReadArgs,
         !integer(row.volume_total) || !integer(row.volume_remain) || row.volume_remain > row.volume_total) return invalid();
     ids.add(row.order_id);
     const issuedAt = walletActivityDate(row.issued), unitPriceISK = unitPrice(row.price);
-    if (!issuedAt) return invalid();
+    if (!issuedAt || Date.parse(issuedAt) > latestIssue) return invalid();
     if (row.is_corporation) continue;
     const state = row.state === 'cancelled' || row.state === 'expired' ? row.state : 'other';
     const side = row.is_buy_order ? 'buy' : 'sell';
@@ -117,8 +118,8 @@ function normalize(value: unknown, selected: Selection, args: CharacterReadArgs,
   included.forEach((order, index) => { order.row = index + 1; });
   const labels = [...types.values()].sort((a, b) => a.typeId - b.typeId);
   const at = now();
-  if (Date.parse(retrievedAt) > at + 60000) return invalid();
-  const cacheExpires = walletActivityDate(walletActivityExpiry(value, Date.parse(retrievedAt)));
+  if (received > at + 60000) return invalid();
+  const cacheExpires = walletActivityDate(walletActivityExpiry(value, received));
   const freshness = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, at), retrievedAt, cacheExpires, lastModified: headerDate(value.lastModified) } as const;
   const other = included.length - expired - cancelled;
   const ready = paging.pages === 1 && freshness.state === 'fresh' && other === 0;
