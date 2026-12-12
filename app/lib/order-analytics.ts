@@ -1,5 +1,5 @@
 import { EveError, listConnections, readEve, type ReadArgs } from './eve';
-import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, latestOrderIssue, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { AnalyticsOrder, OrderAnalytics } from './order-analytics-types';
 
@@ -91,6 +91,7 @@ function summarize(selected: Selection, response: unknown, now: () => number): O
   if (!record(response) || response.characterId !== selected.characterId || response.entity !== selected.entity || response.dataset !== 'orders' ||
       selected.entity === 'corporation' && !integer(response.corporationId, 1) || selected.entity === 'character' && response.corporationId != null || !Array.isArray(response.data) || response.data.length > 5000) return invalid();
   const retrievedAt = timestamp(response.retrievedAt); if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return invalid();
+  const latestIssue = latestOrderIssue(Date.parse(retrievedAt));
   const selectedCoverage = coverage(selected, response), seen = new Set<number>(), orders: AnalyticsOrder[] = [];
   let excludedCorporationOrders = 0;
   for (const row of response.data) {
@@ -102,8 +103,10 @@ function summarize(selected: Selection, response: unknown, now: () => number): O
     if (!integer(row.type_id, 1) || !integer(row.volume_remain) || !integer(row.volume_total, 1) || row.volume_remain > row.volume_total || !integer(row.duration, 1, 36500) ||
         typeof row.price !== 'number' || !Number.isFinite(row.price) || row.price < 0 || row.price > Number.MAX_SAFE_INTEGER ||
         row.is_buy_order !== undefined && typeof row.is_buy_order !== 'boolean' || row.min_volume !== undefined && !integer(row.min_volume, 1)) return invalid();
-    const issuedAt = timestamp(row.issued), ends = issuedAt === null ? NaN : Date.parse(issuedAt) + row.duration * 86400000;
-    if (!issuedAt || !Number.isSafeInteger(ends) || Math.abs(ends) > 8640000000000000) return invalid();
+    const issuedAt = timestamp(row.issued);
+    if (!issuedAt) return invalid();
+    const issued = Date.parse(issuedAt), ends = issued + row.duration * 86400000;
+    if (issued > latestIssue || !Number.isSafeInteger(ends) || Math.abs(ends) > 8640000000000000) return invalid();
     const expiresAt = new Date(ends).toISOString(); if (expiresAt.length !== 24) return invalid();
     // These owner-order endpoints define is_buy_order as optional. ESI omits false
     // optional booleans: https://developers.eveonline.com/blog/esi-and-optional-booleans

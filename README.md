@@ -78,7 +78,7 @@ Production routes trust the `oai-authenticated-user-id` header supplied by the S
 
 Tokens and PKCE verifiers are encrypted on the server. Connection metadata, including character names and IDs, is stored separately. Authorized read results are returned to the calling client; treat account data, chat exports and database backups as private.
 
-Disconnect removes the connector's stored authorization and cancels that user's pending sign-ins, so an earlier callback cannot restore the removed connection. Start a fresh sign-in when reconnecting. Revoking the application grant at EVE is a separate action. See [SECURITY.md](SECURITY.md) for deployment and disclosure guidance.
+Choose **Disconnect** to review the selected character. **Cancel** keeps the connection and saved history. **Disconnect and erase history** removes the character’s stored authorization, permanently deletes their saved wallet history from OptiEVE and cancels your pending sign-ins. An earlier callback cannot restore the removed connection. Reconnecting starts a fresh sign-in and does not restore deleted history. Revoking the application grant at EVE is a separate action. See [SECURITY.md](SECURITY.md) for deployment and disclosure guidance.
 
 ## Data limits
 

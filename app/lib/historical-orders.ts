@@ -1,7 +1,7 @@
 import { buildCharacterRequest, type CharacterReadArgs } from './character-data';
 import { EveError, listConnections, readCharacterData } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { analyticsCacheFreshness } from './overview-summary';
+import { analyticsCacheFreshness, latestOrderIssue } from './overview-summary';
 import { walletActivityDate, walletActivityExpiry } from './wallet-analytics';
 import type { HistoricalOrder, HistoricalOrders, HistoricalOrdersArgs, HistoricalOrderType } from './historical-orders-types';
 
@@ -91,7 +91,7 @@ function normalize(value: unknown, selected: Selection, args: CharacterReadArgs,
   const paging = pageEvidence(value.pagination, selected.page);
   const retrievedAt = walletActivityDate(value.retrievedAt);
   if (!retrievedAt) return invalid();
-  const received = Date.parse(retrievedAt), latestIssue = received + 60000;
+  const received = Date.parse(retrievedAt), latestIssue = latestOrderIssue(received);
   const ids = new Set<number>(), types = new Map<number, HistoricalOrderType>();
   const included: HistoricalOrder[] = [];
   let buy = 0, cancelled = 0, expired = 0;

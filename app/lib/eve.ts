@@ -148,7 +148,14 @@ async function verifyJwt(token:string,clientId:string,signal?:AbortSignal):Promi
   if(!["https://login.eveonline.com","https://login.eveonline.com/","login.eveonline.com"].includes(claims.iss)||!audiences.includes(clientId)||!audiences.includes("EVE Online")||!Number.isFinite(claims.exp)||claims.exp<=now||(claims.nbf!==undefined&&(!Number.isFinite(claims.nbf)||claims.nbf>now+60))||!/^CHARACTER:EVE:\d+$/.test(claims.sub))throw new Error();return claims;
  }catch(error){if(error instanceof EveError&&(error.reason||error.status>=500))throw error;throw new EveError("EVE sign-in could not be verified. Please start sign-in again.",401,'verification');}
 }
-function grantedScopes(claims:Claims){return Array.isArray(claims.scp)?claims.scp:typeof claims.scp==="string"?claims.scp.split(" "):[];}
+function grantedScopes(claims:Claims) {
+ const granted = typeof claims.scp === 'string' ? claims.scp.split(' ') : claims.scp;
+ // Require OAuth scope tokens within the same storage bounds as reconnect.
+ if (!Array.isArray(granted) || !granted.length || granted.length > 256 ||
+     !granted.every(scope => typeof scope === 'string' && /^[\x21\x23-\x5B\x5D-\x7E]{1,160}$/.test(scope)) ||
+     JSON.stringify(granted).length > 32768) return null;
+ return [...new Set(granted)];
+}
 function sameScopeSet(granted:unknown,requested:string[]){return Array.isArray(granted)&&granted.every(scope=>typeof scope==='string')&&new Set(granted).size===new Set(requested).size&&requested.every(scope=>granted.includes(scope));}
 function supportedSavedScopes(value:string){
  let saved:unknown;try{if(value.length>32768)throw new Error();saved=JSON.parse(value);}catch{throw new EveError('Saved read permissions could not be verified. Choose an explicit access option to authorize again.');}
@@ -156,7 +163,7 @@ function supportedSavedScopes(value:string){
  const allowed=new Set([...characterScopes,...corporationScopes,...corporationReadFeatures.map(feature=>feature.scope)]);
  const selected=[...new Set(saved.filter((scope):scope is string=>typeof scope==='string'&&allowed.has(scope)))];
  if(!selected.length)throw new EveError('This connection has no supported read permissions to keep. Choose an explicit access option to authorize again.');
- return selected;
+ return {requested:selected,saved:[...new Set(saved)].sort()};
 }
 function characterIdFrom(claims:Claims){const id=Number(claims.sub.split(":")[2]);if(!Number.isSafeInteger(id)||id<=0)throw new EveError("Invalid character identity.",401);return id;}
 function characterProfile(value:unknown,reason?:ConnectionFailureReason){
@@ -166,23 +173,46 @@ function characterProfile(value:unknown,reason?:ConnectionFailureReason){
 async function publicCharacter(id:number,signal?:AbortSignal){return jsonResponse(await fetchTimed(`${ESI}/characters/${id}`,{headers:headers(),signal}),METADATA_RESPONSE_BYTES,signal);}
 export async function listConnections(user:string){const rows=await db().prepare("SELECT character_id,name,corporation_id,scopes FROM eve_connections WHERE user_id=? ORDER BY name").bind(user).all<Connection>();return rows.results.map(r=>({characterId:r.character_id,name:r.name,corporationId:r.corporation_id,scopes:JSON.parse(r.scopes)}));}
 export async function getStatus(user:string){const setting=await db().prepare("SELECT client_id FROM eve_settings WHERE user_id=?").bind(user).first<{client_id:string}>();return {configured:!!setting,clientId:setting?.client_id||null,setupUrl:origin(),callbackUrl:callbackUrl(),characters:await listConnections(user),scopes,characterDatasets:characterDatasetInfo,corporationFeatures:corporationReadFeatures,corporationDatasets:corporationDatasetInfo};}
-export async function saveConfig(user:string,clientId:unknown){if(typeof clientId!=="string"||!/^\b[a-zA-Z0-9_-]{16,128}\b$/.test(clientId))throw new EveError("Enter the Client ID from your EVE developer application.");await db().prepare("INSERT INTO eve_settings(user_id,client_id) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET client_id=excluded.client_id").bind(user,clientId).run();return {configured:true};}
-export async function startConnect(user:string,corporation:boolean,corporationFeatures:unknown=[]){
- if(typeof corporation!=='boolean')throw new EveError('Choose whether to include corporation finance data.');
- let optionalScopes:string[];try{optionalScopes=selectedCorporationScopes(corporationFeatures);}catch(error){if(error instanceof CorporationArgumentError)throw new EveError(error.message);throw error;}
- return beginConnect(user,[...characterScopes,...(corporation?corporationScopes:[]),...optionalScopes]);
+export async function saveConfig(user:string,clientId:unknown) {
+ if (typeof clientId !== 'string' || !/^\b[a-zA-Z0-9_-]{16,128}\b$/.test(clientId)) throw new EveError("Enter the Client ID from your EVE developer application.");
+ // Enforce the same rule as the editor. A switch cancels older and already
+ // claimed sign-ins in the same transaction, including an A → B → A change.
+ const storage = db();
+ const [,saved] = await storage.batch([
+  storage.prepare("DELETE FROM eve_oauth_states WHERE user_id=? AND EXISTS(SELECT 1 FROM eve_settings WHERE user_id=? AND client_id<>?) AND NOT EXISTS(SELECT 1 FROM eve_connections WHERE user_id=?)").bind(user,user,clientId,user),
+  storage.prepare("INSERT INTO eve_settings(user_id,client_id) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET client_id=excluded.client_id WHERE client_id=excluded.client_id OR NOT EXISTS(SELECT 1 FROM eve_connections WHERE user_id=?)").bind(user,clientId,user),
+ ]);
+ if (!saved.meta.changes) throw new EveError('The saved application has connected characters. Reload connection status before continuing.',409);
+ return {configured:true};
 }
-export async function startReconnect(user:string,reconnectCharacterId:unknown){
+export async function startConnect(user:string,corporation:boolean,corporationFeatures:unknown,clientId:unknown){
+ if(typeof corporation!=='boolean')throw new EveError('Choose whether to include corporation finance data.');
+ let optionalScopes:string[];try{optionalScopes=selectedCorporationScopes(corporationFeatures===undefined?[]:corporationFeatures);}catch(error){if(error instanceof CorporationArgumentError)throw new EveError(error.message);throw error;}
+ if (typeof clientId !== 'string' || !clientId) throw new EveError('Review the Client ID before starting sign-in.');
+ return beginConnect(user,[...characterScopes,...(corporation?corporationScopes:[]),...optionalScopes],clientId);
+}
+export async function startReconnect(user:string,reconnectCharacterId:unknown,reviewDigest:unknown){
  if(!positiveId(reconnectCharacterId))throw new EveError('Choose a connected character to reconnect.');
  const connection=await db().prepare("SELECT scopes FROM eve_connections WHERE user_id=? AND character_id=?").bind(user,reconnectCharacterId).first<{scopes:string}>();
  if(!connection)throw new EveError('Choose a character connected to this private connector.',404);
  if(typeof connection.scopes!=='string')throw new EveError('Saved read permissions could not be verified. Choose an explicit access option to authorize again.');
- return beginConnect(user,supportedSavedScopes(connection.scopes),{reconnectCharacterId,savedScopes:connection.scopes});
+ const {requested,saved}=supportedSavedScopes(connection.scopes);
+ if (typeof reviewDigest !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(reviewDigest)) throw new EveError('Review the character and permissions before reconnecting.');
+ const setting = await db().prepare("SELECT client_id FROM eve_settings WHERE user_id=?").bind(user).first<{client_id:string}>();
+ // The digest is a stale-review check only. No submitted value selects grants.
+ if (!setting || reviewDigest !== await digest(JSON.stringify([setting.client_id,reconnectCharacterId,saved,[...requested].sort()]))) {
+  throw new EveError('The application or saved permissions changed. Review access and reconnect again.',409);
+ }
+ return beginConnect(user,requested,setting.client_id,{reconnectCharacterId,savedScopes:connection.scopes});
 }
-async function beginConnect(user:string,requested:string[],reconnect?:Pick<OAuthFlow,'reconnectCharacterId'|'savedScopes'>){
- const setting=await db().prepare("SELECT client_id FROM eve_settings WHERE user_id=?").bind(user).first<{client_id:string}>();if(!setting)throw new EveError("Save your EVE application's Client ID first.");const state=random(),verifier=random();
- await db().prepare("DELETE FROM eve_oauth_states WHERE expires<?").bind(Date.now()).run();await db().prepare("INSERT INTO eve_oauth_states(state_hash,user_id,encrypted,expires) VALUES(?,?,?,?)").bind(await digest(state),user,await encrypt({verifier,clientId:setting.client_id,requested,...reconnect},`state:${user}:${state}`),Date.now()+600000).run();
- const url=new URL(AUTHORIZE);url.search=new URLSearchParams({response_type:"code",client_id:setting.client_id,redirect_uri:callbackUrl(),scope:requested.join(" "),state,code_challenge:await digest(verifier),code_challenge_method:"S256"}).toString();return {url:url.toString()};
+async function beginConnect(user:string,requested:string[],clientId:string,reconnect?:Pick<OAuthFlow,'reconnectCharacterId'|'savedScopes'>){
+ const state=random(),verifier=random();
+ await db().prepare("DELETE FROM eve_oauth_states WHERE expires<?").bind(Date.now()).run();
+ const encrypted=await encrypt({verifier,clientId,requested,...reconnect},`state:${user}:${state}`);
+ const pending=await db().prepare("INSERT INTO eve_oauth_states(state_hash,user_id,encrypted,expires) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM eve_settings WHERE user_id=? AND client_id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM eve_connections WHERE user_id=? AND character_id=? AND scopes=?))")
+  .bind(await digest(state),user,encrypted,Date.now()+600000,user,clientId,reconnect?.reconnectCharacterId??null,user,reconnect?.reconnectCharacterId??null,reconnect?.savedScopes??null).run();
+ if (!pending.meta.changes) throw new EveError('The application or saved permissions changed. Review access and start again.',409);
+ const url=new URL(AUTHORIZE);url.search=new URLSearchParams({response_type:"code",client_id:clientId,redirect_uri:callbackUrl(),scope:requested.join(" "),state,code_challenge:await digest(verifier),code_challenge_method:"S256"}).toString();return {url:url.toString()};
 }
 export async function cancelConnect(user:string,state:string){
  if(!/^[A-Za-z0-9_-]{43}$/.test(state))return;
@@ -199,21 +229,23 @@ export async function finishConnect(user:string,code:string,state:string){
  const claimed=await connectionStage('state_storage',async()=>db().prepare("UPDATE eve_oauth_states SET encrypted='' WHERE state_hash=? AND user_id=? AND encrypted=? AND expires>?").bind(stateHash,user,row.encrypted,Date.now()).run());if(!claimed.meta.changes){await discardExpiredState(user,stateHash);throw new EveError("This sign-in expired or has already been used. Please start again.");}
  try{
  const flow=await connectionStage('state_decryption',()=>decrypt<OAuthFlow>(row.encrypted,`state:${user}:${state}`));
+ const setting=await connectionStage('connection_storage',()=>db().prepare("SELECT client_id FROM eve_settings WHERE user_id=?").bind(user).first<{client_id:string}>());
+ if (!setting || setting.client_id !== flow.clientId) throw new EveError('The saved application changed. Review access and start again.',409,'connection_storage');
  const reconnect=flow.reconnectCharacterId!==undefined||flow.savedScopes!==undefined;
  if(reconnect){
-  if(!positiveId(flow.reconnectCharacterId)||typeof flow.savedScopes!=='string'||!Array.isArray(flow.requested)||!sameScopeSet(flow.requested,supportedSavedScopes(flow.savedScopes)))throw new EveError('Saved reconnect authorization could not be verified. Start reconnect again.',401,'state_decryption');
+  if(!positiveId(flow.reconnectCharacterId)||typeof flow.savedScopes!=='string'||!Array.isArray(flow.requested)||!sameScopeSet(flow.requested,supportedSavedScopes(flow.savedScopes).requested))throw new EveError('Saved reconnect authorization could not be verified. Start reconnect again.',401,'state_decryption');
   const current=await connectionStage('connection_storage',()=>db().prepare("SELECT scopes FROM eve_connections WHERE user_id=? AND character_id=?").bind(user,flow.reconnectCharacterId).first<{scopes:string}>());
   if(!current||current.scopes!==flow.savedScopes)throw new EveError('This connection changed after reconnect started. Review its current access and start again.',409,'connection_storage');
  }
  const token=await connectionStage('token_request',async()=>oauthResponse(await fetchTimed(TOKEN,{method:"POST",headers:{...headers(),"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"authorization_code",code,code_verifier:flow.verifier,client_id:flow.clientId,redirect_uri:callbackUrl()})})));
  if(!usableTokenResponse(token,true))throw new EveError("EVE did not return a usable authorization.",502,'token_response');const claims=await verifyJwt(token.access_token,flow.clientId),id=characterIdFrom(claims),granted=grantedScopes(claims);
  if(reconnect&&id!==flow.reconnectCharacterId)throw new EveError('EVE returned a different character. Reconnect again and choose the character you selected.',403,'character_mismatch');
- if(reconnect?!sameScopeSet(granted,flow.requested):!flow.requested.every(s=>granted.includes(s)))throw new EveError(reconnect?'EVE did not return exactly the read permissions selected for this reconnect. Review access and reconnect again.':"EVE did not grant all requested read permissions. Please reconnect.",403,'permissions');
+ if(!granted||(reconnect?!sameScopeSet(granted,flow.requested):!flow.requested.every(s=>granted.includes(s))))throw new EveError(reconnect?'EVE did not return exactly the read permissions selected for this reconnect. Review access and reconnect again.':"EVE did not grant all requested read permissions. Please reconnect.",403,'permissions');
  const character=characterProfile(await connectionStage('profile_request',()=>publicCharacter(id)),'profile_response');
  const stored=await connectionStage('token_storage',()=>encrypt({accessToken:token.access_token,refreshToken:token.refresh_token,clientId:flow.clientId,owner:claims.owner,...(reconnect?{authorizedScopes:flow.requested}:{})},`token:${user}:${id}`));
  // Compare the original scope snapshot in the same statement as the write. A
  // newer access choice or disconnect must win even after the early check.
- const saved=await connectionStage('connection_storage',async()=>db().prepare("INSERT INTO eve_connections(user_id,character_id,name,corporation_id,scopes,encrypted,expires,history_epoch) SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM eve_oauth_states WHERE state_hash=? AND user_id=? AND encrypted='' AND expires>?) AND (? IS NULL OR EXISTS(SELECT 1 FROM eve_connections WHERE user_id=? AND character_id=? AND scopes=?)) ON CONFLICT(user_id,character_id) DO UPDATE SET name=excluded.name,corporation_id=excluded.corporation_id,scopes=excluded.scopes,encrypted=excluded.encrypted,expires=excluded.expires,refresh_lock=NULL,refresh_until=NULL,history_epoch=excluded.history_epoch").bind(user,id,character.name,character.corporation_id,JSON.stringify(reconnect?flow.requested:granted),stored,claims.exp*1000,random(),stateHash,user,Date.now(),flow.reconnectCharacterId??null,user,id,flow.savedScopes??null).run());if(!saved.meta.changes)throw new EveError("This sign-in expired, was cancelled or the connection changed. Review access and start again.",409);return {characterId:id};
+ const saved=await connectionStage('connection_storage',async()=>db().prepare("INSERT INTO eve_connections(user_id,character_id,name,corporation_id,scopes,encrypted,expires,history_epoch) SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM eve_oauth_states WHERE state_hash=? AND user_id=? AND encrypted='' AND expires>?) AND EXISTS(SELECT 1 FROM eve_settings WHERE user_id=? AND client_id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM eve_connections WHERE user_id=? AND character_id=? AND scopes=?)) ON CONFLICT(user_id,character_id) DO UPDATE SET name=excluded.name,corporation_id=excluded.corporation_id,scopes=excluded.scopes,encrypted=excluded.encrypted,expires=excluded.expires,refresh_lock=NULL,refresh_until=NULL,history_epoch=excluded.history_epoch").bind(user,id,character.name,character.corporation_id,JSON.stringify(reconnect?flow.requested:granted),stored,claims.exp*1000,random(),stateHash,user,Date.now(),user,flow.clientId,flow.reconnectCharacterId??null,user,id,flow.savedScopes??null).run());if(!saved.meta.changes)throw new EveError("This sign-in expired, was cancelled or the connection changed. Review access and start again.",409);return {characterId:id};
  }finally{
   try{await db().prepare("DELETE FROM eve_oauth_states WHERE state_hash=? AND user_id=? AND encrypted=''").bind(stateHash,user).run();}catch{
    // The consumed claim cannot be replayed and normal expiry cleanup can remove it.
@@ -228,8 +260,9 @@ async function activeToken(user:string,id:number,requiredScope?:string,signal?:A
   row=await db().prepare("SELECT * FROM eve_connections WHERE user_id=? AND character_id=? AND refresh_lock=?").bind(user,id,lock).first<Connection>();if(!row)throw new EveError("The character connection changed. Retry the request.",409);checkScope(row);stored=await decrypt<StoredToken>(row.encrypted,`token:${user}:${id}`);if(row.expires>Date.now()+90000)return {row,stored};
   const token=await oauthResponse(await fetchTimed(TOKEN,{signal,method:"POST",headers:{...headers(),"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"refresh_token",refresh_token:stored.refreshToken,client_id:stored.clientId})}));if(!usableTokenResponse(token,false))throw new EveError("EVE did not return a refreshed authorization.",502);const claims=await verifyJwt(token.access_token,stored.clientId,signal);if(characterIdFrom(claims)!==id||(stored.owner&&claims.owner!==stored.owner))throw new EveError("The character ownership changed. Reconnect the character.",401);
   const granted=grantedScopes(claims);
-  if(stored.authorizedScopes!==undefined&&(!Array.isArray(stored.authorizedScopes)||!sameScopeSet(granted,stored.authorizedScopes)))throw new EveError('EVE returned changed read permissions. Reconnect this character to review access.',401);
-  stored={...stored,accessToken:token.access_token,refreshToken:typeof token.refresh_token==="string"?token.refresh_token:stored.refreshToken};const encrypted=await encrypt(stored,`token:${user}:${id}`),newScopes=JSON.stringify(stored.authorizedScopes??granted);const updated=await db().prepare("UPDATE eve_connections SET encrypted=?,expires=?,scopes=? WHERE user_id=? AND character_id=? AND refresh_lock=?").bind(encrypted,claims.exp*1000,newScopes,user,id,lock).run();if(!updated.meta.changes)throw new EveError("The character was disconnected or reconnected during this request.",409);row={...row,encrypted,expires:claims.exp*1000,scopes:newScopes};checkScope(row);return {row,stored};
+  const authorized = stored.authorizedScopes === undefined ? JSON.parse(row.scopes) : stored.authorizedScopes;
+  if(!granted||!Array.isArray(authorized)||!authorized.every(scope=>typeof scope==='string')||!sameScopeSet(granted,authorized))throw new EveError('EVE returned changed read permissions. Reconnect this character to review access.',401);
+  stored={...stored,accessToken:token.access_token,refreshToken:typeof token.refresh_token==="string"?token.refresh_token:stored.refreshToken};const encrypted=await encrypt(stored,`token:${user}:${id}`),newScopes=JSON.stringify(authorized);const updated=await db().prepare("UPDATE eve_connections SET encrypted=?,expires=?,scopes=? WHERE user_id=? AND character_id=? AND refresh_lock=?").bind(encrypted,claims.exp*1000,newScopes,user,id,lock).run();if(!updated.meta.changes)throw new EveError("The character was disconnected or reconnected during this request.",409);row={...row,encrypted,expires:claims.exp*1000,scopes:newScopes};checkScope(row);return {row,stored};
  }finally{await db().prepare("UPDATE eve_connections SET refresh_lock=NULL,refresh_until=NULL WHERE user_id=? AND character_id=? AND refresh_lock=?").bind(user,id,lock).run();}
 }
 export async function disconnect(user:string,id:unknown){if(!Number.isSafeInteger(id)||Number(id)<=0)throw new EveError("Choose a connected character.");await db().prepare("DELETE FROM eve_oauth_states WHERE user_id=?").bind(user).run();await db().prepare("DELETE FROM eve_connections WHERE user_id=? AND character_id=?").bind(user,id).run();return {disconnected:true,note:"Saved access removed from this connector and pending sign-ins cancelled. To revoke the EVE application grant as well, use EVE's Authorized Applications page."};}
@@ -264,6 +297,21 @@ export async function readEve(user:string,args:ReadArgs,signal?:AbortSignal,opti
  const pageInfo=paginated?pageMetadata(page,pages):null;
  return {...timing,entity:args.entity,dataset:args.dataset,characterId:args.characterId,corporationId:isCorp?corporationId:undefined,division:isCorp&&group==="wallet"?division:undefined,data,source:url.toString(),retrievedAt:new Date().toISOString(),cacheExpires:response.headers.get("expires"),cacheControl:response.headers.get("cache-control"),responseDate:response.headers.get("date"),cacheAge:response.headers.get("age"),lastModified:response.headers.get("last-modified"),page:paginated?page:undefined,pages:transaction?undefined:pages,...(pageInfo??{nextPage:null}),nextFromId:transaction?transactionNextFromId(ids,cursor):null,pagination:transaction?transactionPaginationNotice:paginated?"One page returned. Read all remaining pages before computing totals; a missing or invalid page count means completeness is unknown."+pageLimitNotice(pageInfo):"Single list returned.",notes:isCorp&&group==="wallet"?"Only the selected corporation wallet division is included. Access depends on corporation roles.":undefined};
 }
+function validateAssetLookup(dataset:string,ids:readonly number[]|undefined,data:unknown){
+  if(dataset!=='asset_names'&&dataset!=='asset_locations')return;
+  const requested=new Set(ids),seen=new Set<number>();
+  if(!Array.isArray(data)||data.length>requested.size)throw new EveError('EVE returned an unexpected asset lookup.',502);
+  for(const row of data){
+   if(!isRecord(row)||!positiveId(row.item_id)||!requested.has(row.item_id)||seen.has(row.item_id))throw new EveError('EVE returned an unexpected asset lookup.',502);
+   seen.add(row.item_id);
+   if(dataset==='asset_names'){
+    if(typeof row.name!=='string'||row.name.length>16384)throw new EveError('EVE returned an unexpected asset lookup.',502);
+   }else{
+    const position=row.position;
+    if(!isRecord(position)||!['x','y','z'].every(key=>typeof position[key]==='number'&&Number.isFinite(position[key])))throw new EveError('EVE returned an unexpected asset lookup.',502);
+   }
+  }
+}
 export async function readCharacterData(user:string,args:CharacterReadArgs,signal?:AbortSignal,options:{includeCacheTiming?:boolean}={}){
  let request:ReturnType<typeof buildCharacterRequest>;
  try{request=buildCharacterRequest(args);}catch(error){if(error instanceof CharacterArgumentError)throw new EveError(error.message);throw error;}
@@ -277,6 +325,7 @@ export async function readCharacterData(user:string,args:CharacterReadArgs,signa
  const timing=requestedAt===null?{}:datasetCacheTiming(requestedAt);
  const data=await jsonResponse(response,undefined,signal,expectedStatus);
  if(dataset.result==='array'?!Array.isArray(data):dataset.result==='number'?typeof data!=='number'||!Number.isFinite(data):!data||typeof data!=='object'||Array.isArray(data))throw new EveError("EVE returned an unexpected dataset.",502);
+ validateAssetLookup(args.dataset,request.body,data);
  if(args.dataset==='freelance_jobs')validateFreelanceJobs(data);
  const pagination=dataset.pagination??'none',pageHeader=response.headers.get('x-pages'),pageCount=pageHeader&&/^\d+$/.test(pageHeader)?Number(pageHeader):null,pages=Number.isSafeInteger(pageCount)&&Number(pageCount)>0?pageCount:null;
  const rows:unknown[]|null=Array.isArray(data)?data:null;
@@ -328,26 +377,14 @@ export async function readCorporationData(user:string,args:CorporationReadArgs,s
  const timing=requestedAt===null?{}:datasetCacheTiming(requestedAt);
  const data=await jsonResponse(response,undefined,signal),paginated=dataset.pagination==='page',cursorPaginated=dataset.pagination==='cursor';
  if(dataset.resultType==='array'?!Array.isArray(data):!isRecord(data))throw new EveError('EVE returned an unexpected corporation dataset.',502);
- if(args.dataset==='asset_names'||args.dataset==='asset_locations'){
-  const requested=new Set(request.body),seen=new Set<number>();
-  if(!Array.isArray(data)||data.length>requested.size)throw new EveError('EVE returned an unexpected asset lookup.',502);
-  for(const row of data){
-   if(!isRecord(row)||!positiveId(row.item_id)||!requested.has(row.item_id)||seen.has(row.item_id))throw new EveError('EVE returned an unexpected asset lookup.',502);
-   seen.add(row.item_id);
-   if(args.dataset==='asset_names'){
-    if(typeof row.name!=='string'||row.name.length>16384)throw new EveError('EVE returned an unexpected asset lookup.',502);
-   }else{
-    const position=row.position;
-    if(!isRecord(position)||!['x','y','z'].every(key=>typeof position[key]==='number'&&Number.isFinite(position[key])))throw new EveError('EVE returned an unexpected asset lookup.',502);
-   }
-  }
- }
+ validateAssetLookup(args.dataset,request.body,data);
  if(args.dataset==='mining_extractions'&&(!Array.isArray(data)||data.some(row=>!isRecord(row)||!positiveId(row.structure_id)||!positiveId(row.moon_id)||!['extraction_start_time','chunk_arrival_time','natural_decay_time'].every(key=>apiTimestamp(row[key])))))throw new EveError('EVE returned an unexpected extraction schedule.',502);
  if(args.dataset==='freelance_jobs')validateFreelanceJobs(data);
  if(args.dataset==='projects'&&!Array.isArray(field(data,'projects')))throw new EveError('EVE returned an unexpected corporation dataset.',502);
  if(args.dataset==='project'&&(!isRecord(data)||
   !['details','creator','configuration','progress'].every(key=>isRecord(data[key]))||
-  !['id','name','state','last_modified'].every(key=>typeof data[key]==='string')))throw new EveError('EVE returned an unexpected corporation project.',502);
+  typeof data.id!=='string'||request.path!=='/projects/'+data.id.toLowerCase()||
+  !['name','state','last_modified'].every(key=>typeof data[key]==='string')))throw new EveError('EVE returned an unexpected corporation project.',502);
  if(args.dataset==='project_contribution'&&(!isRecord(data)||typeof data.contributed!=='number'||!Number.isSafeInteger(data.contributed)||data.contributed<0))throw new EveError('EVE returned an unexpected project contribution.',502);
  const pageHeader=response.headers.get('x-pages'),pageCount=pageHeader&&/^\d+$/.test(pageHeader)?Number(pageHeader):null,pages=Number.isSafeInteger(pageCount)&&Number(pageCount)>0?pageCount:null;
  const pageInfo=paginated?pageMetadata(request.page,pages):null;

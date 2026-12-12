@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCorporationData, readPublicNames } from './eve';
-import { analyticsCacheFreshness, boundedOverviewText, overviewDate, OverviewDataError, extractionRows, freelanceRows, numericISK } from './overview-summary';
+import { analyticsCacheFreshness, boundedOverviewText, latestOrderIssue, overviewDate, OverviewDataError, extractionRows, freelanceRows, numericISK } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { CorporationWorkspace, CorporationWorkspaceColumn, CorporationWorkspaceRequest, CorporationWorkspaceRow } from './corporation-workspace-types';
 
@@ -264,7 +264,7 @@ function assetLookup(data: unknown, itemId: number, kind: 'name' | 'location'): 
   return row;
 }
 type AssetDetail = { names: unknown; locations: unknown };
-function table(selected: CorporationWorkspaceRequest, data: unknown, pagination: unknown, now: number, contribution?: unknown, expectedCorporationId?: number, detail?: AssetDetail): Table {
+function table(selected: CorporationWorkspaceRequest, data: unknown, pagination: unknown, now: number, retrievedAt: number, contribution?: unknown, expectedCorporationId?: number, detail?: AssetDetail): Table {
   const nameSelection = selected.includeNames === undefined ? {} : { includeNames: selected.includeNames };
   if (selected.view === 'wallets') {
     if (!record(pagination) || pagination.kind !== 'none') return invalid();
@@ -317,12 +317,15 @@ function table(selected: CorporationWorkspaceRequest, data: unknown, pagination:
       message: `Asset ${selected.itemId} was found again on page ${selected.page} before single-item name and position reads. Custom names are available only for nameable items such as ships and containers; missing name or position data stays unavailable. Coordinates (0, 0, 0) are returned for items in hangars or stations and do not locate a tracked player or ship. The three provider snapshots may differ in time.` };
   }
   if (selected.view === 'order_history') {
+    const latestIssue = latestOrderIssue(retrievedAt);
     const all = rows(data, 'order_id').map(row => {
       if (!integer(row.type_id, 1) || !integer(row.location_id, 1) || !integer(row.wallet_division, 1) || row.wallet_division > 7 ||
           !integer(row.volume_total) || !integer(row.volume_remain) || row.volume_remain > row.volume_total ||
           typeof row.state !== 'string' || !['cancelled', 'expired'].includes(row.state) ||
           (row.is_buy_order !== undefined && typeof row.is_buy_order !== 'boolean') || typeof row.price !== 'number' || row.price < 0) return invalid();
-      return { id: String(row.order_id), cells: { order: row.order_id as number, type: row.type_id, side: row.is_buy_order === true ? 'Buy' : 'Sell', state: row.state, price: amount(row.price), volumeTotal: row.volume_total, volumeRemain: row.volume_remain, issued: date(row.issued), location: row.location_id, division: row.wallet_division } };
+      const issued = date(row.issued);
+      if (issued.length !== 24 || Date.parse(issued) > latestIssue) return invalid();
+      return { id: String(row.order_id), cells: { order: row.order_id as number, type: row.type_id, side: row.is_buy_order === true ? 'Buy' : 'Sell', state: row.state, price: amount(row.price), volumeTotal: row.volume_total, volumeRemain: row.volume_remain, issued, location: row.location_id, division: row.wallet_division } };
     });
     const portion = pageTable(selected, all, pagination);
     return { ...portion, columns: [{ key: 'order', label: 'Order ID' }, { key: 'type', label: 'Item type ID' }, { key: 'side', label: 'Side' }, { key: 'state', label: 'Provider state' }, { key: 'price', label: 'Quoted unit price', unit: 'ISK' }, { key: 'volumeTotal', label: 'Original quantity', unit: 'count' }, { key: 'volumeRemain', label: 'Remaining quantity', unit: 'count' }, { key: 'issued', label: 'Issued', unit: 'datetime' }, { key: 'location', label: 'Location ID' }, { key: 'division', label: 'Wallet division' }], message: `${portion.message} EVE retains up to 90 days of cancelled or expired corporation orders. Remaining quantity and provider state do not prove fills, proceeds or profit; wallet transactions are separate. Issuer identities are omitted. Accountant or Trader access is required.` };
@@ -487,7 +490,7 @@ export function createCorporationWorkspaceReader(dependencies: Dependencies) {
         if (!record(own.pagination) || own.pagination.kind !== 'none') return invalid();
         contribution = own.data;
       }
-      const rendered = table(selected, result.data, result.pagination, now(), contribution, corporationId, assetDetail);
+      const rendered = table(selected, result.data, result.pagination, now(), Date.parse(sources[0].retrievedAt), contribution, corporationId, assetDetail);
       const namesIncomplete = await addPublicNames(selected, rendered, dependencies, sources, signal);
       signal.throwIfAborted();
       const completedAt = now();

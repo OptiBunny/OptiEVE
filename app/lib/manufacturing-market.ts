@@ -4,7 +4,9 @@ const ESI = 'https://esi.evetech.net';
 const COMPATIBILITY = '2026-10-31';
 const MAX_QUANTITY = 1_000_000_000_000;
 const DAY = 86_400_000;
-export class ManufacturingMarketError extends Error {}
+export class ManufacturingMarketError extends Error {
+  constructor(message: string, public readonly status = 400) { super(message); }
+}
 export class ManufacturingMarketNotFoundError extends ManufacturingMarketError {}
 const fail = (message = 'EVE returned public data that could not be validated safely.'): never => { throw new ManufacturingMarketError(message); };
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -188,7 +190,8 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
       if (response.status !== 200) {
         cancelBody(response);
         if (response.status === 404) throw new ManufacturingMarketNotFoundError('The requested public EVE record was not found. Private structures are not supported as market stations here.');
-        return fail(response.status === 420 || response.status === 429 ? 'EVE is rate limiting public reads. Retry later; no automatic retry was made.' : 'Public EVE data is temporarily unavailable. No upstream body was retained.');
+        if (response.status === 420 || response.status === 429) throw new ManufacturingMarketError('EVE is rate limiting public reads. Retry later; no automatic retry was made.', 429);
+        return fail('Public EVE data is temporarily unavailable. No upstream body was retained.');
       }
       const receivedAt = now();
       const data = await publicBody(response, maxBytes, active); active.throwIfAborted();
@@ -299,7 +302,17 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
     if (!record(input) || !keys(input, ['solarSystemId', 'typeIds']) || !integer(input.solarSystemId, 1) || !ids(input.typeIds, 1, 100)) return fail('Choose one manufacturing system and 1–100 unique material type IDs.');
     const signal = signalFor(options);
     for (const path of ['/industry/systems', '/markets/prices']) if (!pricesCache.has(path)) pricesCache.set(path, get(path, signal, 12 * 1024 * 1024));
-    const [systems, prices] = await Promise.all([pricesCache.get('/industry/systems')!, pricesCache.get('/markets/prices')!]); signal.throwIfAborted();
+    // Both reads have started. Surface throttling immediately, but do not let
+    // an ordinary failure hide a rate limit on the other feed.
+    const costFeed = (path: string) => pricesCache.get(path)!.catch((error: unknown) => {
+      signal.throwIfAborted();
+      if (error instanceof ManufacturingMarketError && error.status !== 429) return error;
+      throw error;
+    });
+    const [systems, prices] = await Promise.all([costFeed('/industry/systems'), costFeed('/markets/prices')]);
+    signal.throwIfAborted();
+    if (systems instanceof ManufacturingMarketError) throw systems;
+    if (prices instanceof ManufacturingMarketError) throw prices;
     if (!Array.isArray(systems.data) || systems.data.length > 20000 || !Array.isArray(prices.data) || prices.data.length > 100000) return fail();
     let manufacturingCostIndex: string | null = null; const seenSystems = new Set<number>();
     for (const system of systems.data) {

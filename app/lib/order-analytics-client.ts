@@ -32,12 +32,14 @@ export function orderAnalyticsResponse(value: unknown, input: OrderAnalyticsArgs
   if (corporation && result.corporationId === null || !corporation && coverage.pages !== null || coverage.kind !== kind || coverage.pages !== null && page !== null && coverage.pages < page || coverage.nextPage !== (more && page !== null && page < 500 ? page + 1 : null) || coverage.pageLimitReached !== (page === 500 && more !== false) ||
       fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > Date.parse(result.generatedAt) + 60000 || fresh.state !== (Date.parse(fresh.retrievedAt) > Date.parse(result.generatedAt) || fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh') || result.summary === null) throw invalid();
   const summary = result.summary, orders = result.orders, now = Date.parse(result.generatedAt);
+  const latestIssue = Date.parse(fresh.retrievedAt) + 60_000;
   const catalog = new Map<number, { name: string; mapped: boolean }>();
   for (const row of orders) { const known = catalog.get(row.typeId); if (known && (known.name !== row.name || known.mapped !== row.mapped)) throw invalid(); catalog.set(row.typeId, row); }
   if (summary.orders !== orders.length || coverage.rows !== orders.length + summary.excludedCorporationOrders || corporation && summary.excludedCorporationOrders !== 0 || new Set(orders.map(row => row.orderId)).size !== orders.length ||
       summary.types !== new Set(orders.map(row => row.typeId)).size || summary.buy !== orders.filter(row => row.side === 'buy').length || summary.sell !== orders.filter(row => row.side === 'sell').length || summary.unknownSide !== orders.filter(row => row.side === 'unknown').length ||
       summary.pastReportedExpiry !== orders.filter(row => Date.parse(row.expiresAt) <= now).length || summary.dueWithin24h !== orders.filter(row => Date.parse(row.expiresAt) > now && Date.parse(row.expiresAt) <= now + 86400000).length || summary.unmappedTypes !== orders.filter(row => !row.mapped).length ||
-      orders.some(row => row.remainingQuantity > row.originalQuantity || Date.parse(row.expiresAt) !== Date.parse(row.issuedAt) + row.durationDays * 86400000 || !row.mapped && row.name !== `Type ${row.typeId}`) ||
+      orders.some(row => row.remainingQuantity > row.originalQuantity || Date.parse(row.issuedAt) > latestIssue ||
+        Date.parse(row.expiresAt) !== Date.parse(row.issuedAt) + row.durationDays * 86400000 || !row.mapped && row.name !== `Type ${row.typeId}`) ||
       result.status !== (kind === 'complete_returned_response' && fresh.state === 'fresh' && summary.unknownSide === 0 && summary.unmappedTypes === 0 ? 'ready' : 'partial')) throw invalid();
   return result;
 }

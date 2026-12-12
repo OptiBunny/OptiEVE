@@ -5,7 +5,12 @@ const sectionIds = ['wallet', 'training', 'orders', 'industry', 'contracts', 'pr
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === 'string' && value.length <= 2048;
 const date = (value: unknown): value is string => typeof value === 'string' && value.length <= 64 && Number.isFinite(Date.parse(value));
-const nullableDate = (value: unknown) => value === null || date(value);
+function nullableDate(value: unknown): boolean {
+  if (value === null) return true;
+  if (!date(value)) return false;
+  const canonical = new Date(value).toISOString();
+  return canonical.length === 24 && (value === canonical || value === canonical.replace('.000Z', 'Z'));
+}
 const identifier = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 function metric(value: unknown): value is OverviewMetric {
   return record(value) && text(value.label) && (text(value.value) || typeof value.value === 'number' && Number.isFinite(value.value)) &&

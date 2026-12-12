@@ -46,6 +46,7 @@ export default function ConnectionPanel(){
  const [origin,setOrigin]=useState('');
  const [status,setStatus]=useState<ConnectionStatus|null>(null),[clientId,setClientId]=useState(''),[corporation,setCorporation]=useState(false),[busy,setBusy]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('');
  const [statusLoading,setStatusLoading]=useState(true),[statusError,setStatusError]=useState(''),[signedOut,setSignedOut]=useState(false);
+ const [disconnectId,setDisconnectId]=useState<number|null>(null);
  const [tab,setTab]=useState<WorkspaceDestination>('overview');
  const [handoff,setHandoff]=useState<OverviewHandoff|null>(null);
  const [navigationRevision,setNavigationRevision]=useState(0);
@@ -53,7 +54,7 @@ export default function ConnectionPanel(){
  const navigationState=useRef<{status:ConnectionStatus|null;ready:boolean;tab:WorkspaceDestination}>({status:null,ready:false,tab:'overview'});
  const navigationReady=!!status?.configured&&!statusLoading&&!statusError&&!signedOut&&!busy;
  useLayoutEffect(()=>{navigationState.current={status,ready:navigationReady,tab};return()=>{navigationState.current.ready=false;};},[status,navigationReady,tab,navigationRevision]);
- function selectTab(next:WorkspaceDestination){if(navigationState.current.tab===next&&!handoffRef.current)return;setNavigationRevision(++navigationEpoch.current);navigationState.current.tab=next;handoffRef.current=null;setHandoff(null);setTab(next);}
+ function selectTab(next:WorkspaceDestination){if(navigationState.current.tab===next&&!handoffRef.current)return;setDisconnectId(null);setNavigationRevision(++navigationEpoch.current);navigationState.current.tab=next;handoffRef.current=null;setHandoff(null);setTab(next);}
  const [corporationFeatures,setCorporationFeatures]=useState<string[]>([]);
  const [accessPreset,setAccessPreset]=useState<'character'|'all'|'custom'>('character');
  const [reconnectReview,setReconnectReview]=useState<ReconnectReview|null>(null);
@@ -61,7 +62,7 @@ export default function ConnectionPanel(){
  const requestSequence=useRef(0);
  const reload=useCallback(async()=>{
   setNavigationRevision(++navigationEpoch.current);if(handoffRef.current)setTab('overview');handoffRef.current=null;setHandoff(null);navigationState.current.ready=false;
-  const sequence=++requestSequence.current;setStatusLoading(true);setStatusError('');setSignedOut(false);
+  const sequence=++requestSequence.current;setDisconnectId(null);setStatusLoading(true);setStatusError('');setSignedOut(false);
   try{const value=connectionStatus(await connectionRequest('status'));if(sequence!==requestSequence.current)return false;setStatus(value);setClientId(value.clientId||'');setReconnectReview(current=>current&&reconnectReviewIsCurrent(value,current)?current:null);return true;}
   catch(e){if(sequence!==requestSequence.current)return false;setStatus(null);setReconnectReview(null);setStatusError((e as Error).message);setSignedOut(e instanceof ConnectionResponseError&&e.status===401);return false;}
   finally{if(sequence===requestSequence.current)setStatusLoading(false);}
@@ -79,10 +80,51 @@ export default function ConnectionPanel(){
   if(q.size)history.replaceState(null,'','/');
   return invalidateStatusRequests;
  },[reload,invalidateStatusRequests]);
- async function connect(){setBusy(true);setError('');try{if(!status)throw new ConnectionResponseError('Reload connection status before continuing.');let body;if(reconnectReview){body=reconnectAuthorization(status,reconnectReview);}else{selectedConnectionScopes(status,{corporation,corporationFeatures});if(!status.configured||clientId!==status.clientId)await connectionRequest('config',{clientId:clientId.trim()});body={corporation,corporationFeatures};}const result=await connectionRequest('connect',body);window.location.assign(signInUrl(result));}catch(e){setError((e as Error).message);if(e instanceof ConnectionResponseError&&e.status===401)void reload();setBusy(false);}}
- function choosePreset(preset:'character'|'all'){if(!status)return;const selection=connectionAccessPreset(status,preset);setReconnectReview(null);setAccessPreset(preset);setCorporation(selection.corporation);setCorporationFeatures(selection.corporationFeatures);setError('');setNotice('');}
- function reconnect(id:number){if(!status)return;try{setReconnectReview(reviewReconnect(status,id));setError('');setNotice('');accessReview.current?.focus();accessReview.current?.scrollIntoView({block:'start'});}catch(e){setError((e as Error).message);}}
- async function disconnect(id:number){setBusy(true);setError('');try{await connectionRequest('disconnect',{characterId:id});setNotice('Character removed and pending sign-ins cancelled. You can also revoke the app on EVE’s Authorized Applications page.');await reload();}catch(e){setError((e as Error).message);if(e instanceof ConnectionResponseError&&e.status===401)void reload();}finally{setBusy(false);}}
+ async function connect() {
+  setDisconnectId(null);
+  setBusy(true);
+  setError('');
+  try {
+   if (!status) throw new ConnectionResponseError('Reload connection status before continuing.');
+   const selectedId = clientId.trim();
+   let body;
+   if (reconnectReview) {
+    body = await reconnectAuthorization(status,reconnectReview);
+   } else {
+    selectedConnectionScopes(status,{corporation,corporationFeatures});
+    if (!status.configured || selectedId !== status.clientId) {
+     await connectionRequest('config',{clientId:selectedId});
+     // Save and redirect are separate requests. A failed redirect must not
+     // leave the previous ID as the comparison value on the next attempt.
+     setStatus({...status,configured:true,clientId:selectedId});
+     setClientId(selectedId);
+    }
+    body = {corporation,corporationFeatures,clientId:selectedId};
+   }
+   const result = await connectionRequest('connect',body);
+   window.location.assign(signInUrl(result,selectedId,scopes));
+  } catch (e) {
+   setError((e as Error).message);
+   if (e instanceof ConnectionResponseError && (e.status===401 || e.status===409)) void reload();
+   setBusy(false);
+  }
+ }
+ function choosePreset(preset:'character'|'all'){if(!status)return;setDisconnectId(null);const selection=connectionAccessPreset(status,preset);setReconnectReview(null);setAccessPreset(preset);setCorporation(selection.corporation);setCorporationFeatures(selection.corporationFeatures);setError('');setNotice('');}
+ function reconnect(id:number){if(!status)return;setDisconnectId(null);try{setReconnectReview(reviewReconnect(status,id));setError('');setNotice('');accessReview.current?.focus();accessReview.current?.scrollIntoView({block:'start'});}catch(e){setError((e as Error).message);}}
+ async function disconnect(id:number) {
+  if (id!==disconnectId || busy || statusLoading) return;
+  setDisconnectId(null);
+  setBusy(true);
+  setError('');
+  try {
+   await connectionRequest('disconnect',{characterId:id,confirmEraseHistory:true});
+   setNotice('Character and saved wallet history removed. Pending sign-ins cancelled. You can also revoke the app on EVE’s Authorized Applications page.');
+   await reload();
+  } catch (e) {
+   setError((e as Error).message);
+   if (e instanceof ConnectionResponseError && e.status===401) void reload();
+  } finally { setBusy(false); }
+ }
  const context=JSON.stringify(status?.characters??[]),callbackEpoch=navigationRevision;
  const handoffIsCurrent=!handoff||(handoff.context===context&&status?.characters.some(character=>character.characterId===handoff.shortcut.characterId));
  const seed=handoffIsCurrent?handoff:null;
@@ -149,7 +191,18 @@ export default function ConnectionPanel(){
    </details>
    {!validSelection&&!reconnectReview&&<p className="alert" role="alert">Available permissions changed. Choose an access preset again.</p>}
    <button className="button primary" onClick={connect} disabled={busy||statusLoading||!clientId.trim()||!status||!scopes.length||(!reconnectReview&&!validSelection)}>{busy?'Working…':'Continue to EVE sign-in →'}</button><p className="fine">Data is fetched when requested. Optional private wallet history is off by default and requires explicit enablement and manual capture. This connection cannot place orders, change prices, move assets or spend ISK. EVE caches data, so updates may take time to appear.</p><a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a></section>
-   <section className="panel connected"><div className="section-title"><span className="step">03</span><h2>Connected characters</h2></div>{!status?<p>{statusLoading?'Loading connection status…':'Connection status is unavailable.'}</p>:status.characters.length===0?<p className="empty">No EVE characters connected yet.</p>:status.characters.map(c=><div className="character" key={c.characterId}><div><strong>{c.name}</strong><small>Character {c.characterId} · Corporation {c.corporationId}</small>{status.scopes.character.some(scope=>!c.scopes.includes(scope))&&<small>New read features available. Choose an access preset to add them; Reconnect keeps existing permissions.</small>}</div><div className="character-actions"><button className="small" aria-label={'Reconnect '+c.name} disabled={busy||statusLoading} onClick={()=>reconnect(c.characterId)}>Reconnect</button><button className="small" disabled={busy||statusLoading} onClick={()=>disconnect(c.characterId)}>Disconnect</button></div></div>)}<p>In ChatGPT, select <strong>OptiEVE</strong> from your personal plugins. Then ask: “Summarize my market orders and inventory.”</p><a className="text-link" href="https://chatgpt.com/plugins" target="_blank" rel="noreferrer">Open ChatGPT Plugins ↗</a></section></div></div>}
+   <section className="panel connected"><div className="section-title"><span className="step">03</span><h2>Connected characters</h2></div>{!status?<p>{statusLoading?'Loading connection status…':'Connection status is unavailable.'}</p>:status.characters.length===0?<p className="empty">No EVE characters connected yet.</p>:status.characters.map(c=><div className="character" key={c.characterId}><div><strong>{c.name}</strong><small>Character {c.characterId} · Corporation {c.corporationId}</small>{status.scopes.character.some(scope=>!c.scopes.includes(scope))&&<small>New read features available. Choose an access preset to add them; Reconnect keeps existing permissions.</small>}</div>
+    {disconnectId===c.characterId?<div>
+     <p className="alert" role="alert" id="disconnect-warning">Disconnect {c.name} (character {c.characterId})? This will permanently erase this character’s saved wallet history from OptiEVE and cancel all your pending sign-ins. It will leave your EVE account unchanged.</p>
+     <div className="character-actions">
+      <button className="small" disabled={busy||statusLoading} onClick={()=>setDisconnectId(null)}>Cancel</button>
+      <button className="small" aria-describedby="disconnect-warning" disabled={busy||statusLoading} onClick={()=>void disconnect(c.characterId)}>Disconnect and erase history</button>
+     </div>
+    </div>:<div className="character-actions">
+     <button className="small" aria-label={'Reconnect '+c.name} disabled={busy||statusLoading} onClick={()=>reconnect(c.characterId)}>Reconnect</button>
+     <button className="small" aria-label={'Disconnect '+c.name} disabled={busy||statusLoading} onClick={()=>{setDisconnectId(c.characterId);setError('');setNotice('');}}>Disconnect</button>
+    </div>}
+   </div>)}<p>In ChatGPT, select <strong>OptiEVE</strong> from your personal plugins. Then ask: “Summarize my market orders and inventory.”</p><a className="text-link" href="https://chatgpt.com/plugins" target="_blank" rel="noreferrer">Open ChatGPT Plugins ↗</a></section></div></div>}
   <footer>Check source and report timestamps when reading freshness and schedules. Connected through CCP’s ESI API · Access credentials stay encrypted on the server · <a href="https://developers.eveonline.com/authorized-apps" target="_blank" rel="noreferrer">Manage EVE authorization ↗</a></footer>
   </main>;
 }

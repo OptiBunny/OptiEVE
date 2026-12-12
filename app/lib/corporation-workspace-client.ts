@@ -37,9 +37,15 @@ export function corporationWorkspaceResponse(value: unknown, args: CorporationWo
       !nullableDate(value.retrievedAt) || !nullableDate(value.cacheExpires) || !Array.isArray(value.sources) || value.sources.length > 4 ||
       !value.sources.every(source => record(source) && text(source.dataset) && text(source.scope) && metadataDate(source.retrievedAt) && nullableDate(source.cacheExpires)) ||
       !Array.isArray(value.columns) || value.columns.length > 12 || !Array.isArray(value.rows) || value.rows.length > 100) return invalid();
+  let latestIssue: number | null = null;
   if (value.status === 'ready' || value.status === 'partial') {
     if (!metadataDate(value.retrievedAt) || value.coverage === 'unavailable' || value.sources.length === 0) return invalid();
     const sources = value.sources as CorporationWorkspace['sources'];
+    if (args.view === 'order_history') {
+      // Public names may have an earlier timestamp than the actual order page.
+      if (sources[0].dataset !== 'order_history' || sources.length > 2 || sources.length === 2 && sources[1].dataset !== 'public_names') return invalid();
+      latestIssue = Date.parse(sources[0].retrievedAt) + 60_000;
+    }
     const generatedAt = value.generatedAt;
     const earliestRead = sources.map(source => source.retrievedAt).sort()[0];
     const earliestExpiry = sources.every(source => source.cacheExpires !== null) ? sources.map(source => source.cacheExpires as string).sort()[0] : null;
@@ -67,6 +73,7 @@ export function corporationWorkspaceResponse(value: unknown, args: CorporationWo
           (column.unit === 'count' && (typeof cell !== 'number' || !Number.isSafeInteger(cell) || cell < 0)) ||
           (column.unit === 'ISK' && typeof cell !== 'number') || (column.unit === 'datetime' && !date(cell))) return invalid();
     }
+    if (args.view === 'order_history' && (latestIssue === null || !metadataDate(row.cells.issued) || Date.parse(row.cells.issued) > latestIssue)) return invalid();
     if (args.view === 'extractions' && (!id(row.cells.structure) || !id(row.cells.moon) || row.id !== String(row.cells.structure) ||
         !date(row.cells.start) || !date(row.cells.arrival) || !date(row.cells.decay) ||
         Date.parse(row.cells.start) > Date.parse(row.cells.arrival) || Date.parse(row.cells.arrival) > Date.parse(row.cells.decay) ||
