@@ -21,6 +21,7 @@ export type ConnectionStatus = {
 };
 export type ConnectionAccessSelection = { corporation: boolean; corporationFeatures: string[] };
 export type ReconnectReview = {
+  clientId: string;
   characterId: number;
   name: string;
   scopes: string[];
@@ -53,21 +54,26 @@ export function reviewReconnect(status: ConnectionStatus, characterId: number): 
   const supported = selectedConnectionScopes(status, connectionAccessPreset(status, 'all'));
   const saved = [...new Set(character.scopes)].sort();
   const scopes = supported.filter(scope => saved.includes(scope));
-  return { characterId, name: character.name, scopes, omittedScopeCount: saved.length - scopes.length, grantSnapshot: JSON.stringify(saved) };
+  return { clientId: status.clientId, characterId, name: character.name, scopes, omittedScopeCount: saved.length - scopes.length, grantSnapshot: JSON.stringify(saved) };
 }
 
 export function reconnectReviewIsCurrent(status: ConnectionStatus, review: ReconnectReview): boolean {
   try {
     const current = reviewReconnect(status, review.characterId);
-    return current.name === review.name && current.grantSnapshot === review.grantSnapshot &&
+    return current.clientId === review.clientId && current.name === review.name && current.grantSnapshot === review.grantSnapshot &&
       current.omittedScopeCount === review.omittedScopeCount && JSON.stringify(current.scopes) === JSON.stringify(review.scopes);
   } catch { return false; }
 }
 
-export function reconnectAuthorization(status: ConnectionStatus, review: ReconnectReview): { reconnectCharacterId: number } {
+export async function reconnectAuthorization(status: ConnectionStatus, review: ReconnectReview) {
   if (!reconnectReviewIsCurrent(status, review)) throw new ConnectionResponseError('This character’s permissions changed. Review its reconnect selection again.');
   if (!review.scopes.length) throw new ConnectionResponseError('No supported permissions remain for this character. Choose an access preset to continue.');
-  return { reconnectCharacterId: review.characterId };
+  // Compare the complete reviewed set without sending selectors for new grants.
+  // Sort on code units so the browser and Worker agree regardless of locale.
+  const snapshot = JSON.stringify([review.clientId, review.characterId, JSON.parse(review.grantSnapshot), [...review.scopes].sort()]);
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(snapshot));
+  const reviewDigest = btoa(String.fromCharCode(...new Uint8Array(hash))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return { reconnectCharacterId: review.characterId, reviewDigest };
 }
 
 const callbackErrors: Record<string, string> = {
@@ -129,11 +135,15 @@ export function connectionStatus(value: unknown): ConnectionStatus {
   return value as ConnectionStatus;
 }
 
-export function signInUrl(value: unknown): string {
+export function signInUrl(value: unknown, clientId: string, scopes: readonly string[]): string {
   if (record(value) && typeof value.url === 'string') {
     try {
       const url = new URL(value.url);
-      if (url.origin === 'https://login.eveonline.com' && !url.username && !url.password) return url.href;
+      const grants = url.searchParams.get('scope')?.split(' ') ?? [];
+      if (url.origin === 'https://login.eveonline.com' && !url.username && !url.password &&
+          url.pathname === '/v2/oauth/authorize' && url.searchParams.getAll('client_id').length === 1 &&
+          url.searchParams.get('client_id') === clientId && url.searchParams.getAll('scope').length === 1 &&
+          grants.length === scopes.length && scopes.length > 0 && scopes.every(scope => grants.includes(scope))) return url.href;
     } catch { /* Report a safe, actionable message below. */ }
   }
   throw new ConnectionResponseError('The connection service returned an unexpected sign-in address. Please try again.');

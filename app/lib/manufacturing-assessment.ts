@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData, readCorporationData, readEve } from './eve';
 import { lookupManufacturingRecipes, readManufacturingCatalogStatus } from './manufacturing-catalog';
-import { createManufacturingMarketReader } from './manufacturing-market';
+import { createManufacturingMarketReader, ManufacturingMarketError } from './manufacturing-market';
 import { projectManufacturingStock } from './manufacturing-stock';
 import { estimateManufacturing, manufacturingRequirements, manufacturingPlanSchema, unlistedManufacturingMaterials, validateManufacturingPlan, type ManufacturingPlan, type ManufacturingEvidence, type ManufacturingRecipe } from './manufacturing-estimate';
 
@@ -143,6 +143,21 @@ export function manufacturingSourceFreshness(sources: unknown, at: number, lates
   }
   return unknown ? 'unknown' : 'fresh';
 }
+/** Connection changes and throttling invalidate this invocation, including
+ * concurrent quotes. Missing optional permissions remain per-source gaps. */
+export function createManufacturingRequest(parent?: AbortSignal) {
+  const stop = new AbortController();
+  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(55000), ...(parent ? [parent] : [])]);
+  function checkFailure(error: unknown) {
+    signal.throwIfAborted();
+    if (error instanceof ManufacturingMarketError && error.status === 429) error = new EveError(error.message, 429);
+    if (error instanceof EveError && [401, 404, 409, 429].includes(error.status)) {
+      stop.abort(error);
+      throw error;
+    }
+  }
+  return { signal, checkFailure };
+}
 export async function manufacturingAbortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
   let cancel: () => void = () => {};
@@ -235,11 +250,11 @@ export function prepareManufacturingRecipe(blueprintTypeId: number, lookup = loo
 
 /** One owner-scoped, bounded, memory-only assessment. No client supplied prices,
  * balances, stock quantities or skill claims become authoritative evidence. */
-export function createManufacturingAssessment(deps: ManufacturingAssessmentDependencies, sharedClock?: ReturnType<typeof createManufacturingEvaluationClock>) {
+export function createManufacturingAssessment(deps: ManufacturingAssessmentDependencies, sharedClock?: ReturnType<typeof createManufacturingEvaluationClock>, sharedRequest?: ReturnType<typeof createManufacturingRequest>) {
   return async (user: string, raw: unknown, options: { signal?: AbortSignal } = {}) => {
     const args = validateManufacturingAssessmentInput(raw), clock = sharedClock ?? createManufacturingEvaluationClock(deps.now), now = clock.now;
     if (!user) throw new EveError('Sign in to the private connector first.', 401);
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const { signal, checkFailure } = sharedRequest ?? createManufacturingRequest(options.signal);
     await requireManufacturingOwner(deps, user, args.characterId, signal);
     const { recipe, provenance } = deps.preparedRecipes?.get(args.blueprintTypeId) ?? prepareManufacturingRecipe(args.blueprintTypeId, deps.catalog);
     const plan: ManufacturingPlan = structuredClone(args.plan), issues: string[] = [], privateSources: Source[] = [];
@@ -252,7 +267,7 @@ export function createManufacturingAssessment(deps: ManufacturingAssessmentDepen
       try {
         value = await manufacturingAbortable(() => legacy ? deps.legacy(user, { characterId: args.characterId, entity, dataset: 'orders', ...(entity === 'corporation' ? { page: page ?? 1 } : {}) }, signal, { includeCacheTiming: true })
           : deps[entity](user, { characterId: args.characterId, dataset, ...(parameters ? { parameters } : page === undefined ? {} : { parameters: { page } }) }, signal, { includeCacheTiming: true }), signal);
-      } catch { signal.throwIfAborted(); issues.push(`${entity} ${dataset}: unavailable; no missing value was assumed.`); return null; }
+      } catch (error) { checkFailure(error); issues.push(`${entity} ${dataset}: unavailable; no missing value was assumed.`); return null; }
       signal.throwIfAborted();
       if (!record(value) || value.characterId !== args.characterId || value.dataset !== dataset || (value.entity !== undefined && value.entity !== entity) || typeof value.retrievedAt !== 'string' || manufacturingExpiryTime(value.retrievedAt) === null || Date.parse(value.retrievedAt) > now() + 60000) throw new EveError('Private manufacturing data failed its ownership or response checks.', 502);
       if (entity === 'corporation') {
@@ -335,7 +350,7 @@ export function createManufacturingAssessment(deps: ManufacturingAssessmentDepen
     const quote = async (typeId: number, quantity: number, side: 'buy_materials' | 'sell_output') => {
       if (!quantity || excluded.size > 2000) return null;
       try { return await manufacturingAbortable(() => market.quote({ regionId: args.marketRegionId, stationId: args.marketStationId, typeId, quantity, side, excludeOrderIds: [...excluded], ownOrdersComplete: exclusionsVerified, maxPages: args.maxMarketPages ?? 2 }, { signal }), signal); }
-      catch { signal.throwIfAborted(); issues.push(`Public depth for type ${typeId} (${side}) is unavailable.`); return null; }
+      catch (error) { checkFailure(error); issues.push(`Public depth for type ${typeId} (${side}) is unavailable.`); return null; }
     };
     const materials: ManufacturingEvidence['materials'] = [];
     // Three bounded workers share one request-scoped public book cache.
@@ -352,8 +367,8 @@ export function createManufacturingAssessment(deps: ManufacturingAssessmentDepen
     }));
     const output = await quote(requirements.product.typeId, requirements.product.quantity, 'sell_output');
     let industry: ManufacturingEvidence['industry'] = null, liquidity: unknown = null, industrySources: unknown = null;
-    try { const costs = await manufacturingAbortable(() => market.costs({ solarSystemId: args.manufacturingSystemId, typeIds: recipe.materials.map(m => m.typeId) }, { signal }), signal); industrySources = costs.sources; industry = { costIndex: costs.manufacturingCostIndex, adjustedPrices: costs.adjustedPrices, ready: costs.complete && costs.sourceFreshness === 'fresh' }; } catch { signal.throwIfAborted(); issues.push('Adjusted prices or the manufacturing cost index are unavailable.'); }
-    try { liquidity = await manufacturingAbortable(() => market.history({ regionId: args.marketRegionId, typeId: requirements.product.typeId, days: 30 }, { signal }), signal); } catch { signal.throwIfAborted(); issues.push('Regional product history is unavailable; liquidity is not assumed.'); }
+    try { const costs = await manufacturingAbortable(() => market.costs({ solarSystemId: args.manufacturingSystemId, typeIds: recipe.materials.map(m => m.typeId) }, { signal }), signal); industrySources = costs.sources; industry = { costIndex: costs.manufacturingCostIndex, adjustedPrices: costs.adjustedPrices, ready: costs.complete && costs.sourceFreshness === 'fresh' }; } catch (error) { checkFailure(error); issues.push('Adjusted prices or the manufacturing cost index are unavailable.'); }
+    try { liquidity = await manufacturingAbortable(() => market.history({ regionId: args.marketRegionId, typeId: requirements.product.typeId, days: 30 }, { signal }), signal); } catch (error) { checkFailure(error); issues.push('Regional product history is unavailable; liquidity is not assumed.'); }
     // Read funding last, also binding the final corporation read to the same identity.
     const funding = await read(args.resourceEntity, args.resourceEntity === 'corporation' ? 'wallet_balances' : 'wallet_balance');
     let walletISK: string | null = null;

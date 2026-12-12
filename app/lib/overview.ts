@@ -55,8 +55,12 @@ function blank(spec: SectionSpec, status: OverviewSection['status'], message: st
 }
 function headerDate(value: unknown): string | null {
   if (typeof value !== 'string' || value.length > 100) return null;
-  const time = Date.parse(value);
-  return Number.isFinite(time) ? new Date(time).toISOString() : null;
+  const iso = overviewDate(value);
+  if (iso) return iso.length === 24 ? iso : null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime()) || date.toUTCString() !== value) return null;
+  const stamp = date.toISOString();
+  return stamp.length === 24 ? stamp : null;
 }
 function cacheControl(value: unknown): string | null {
   if (typeof value !== 'string' || value.length > 512) return null;
@@ -126,7 +130,9 @@ export function createOverviewReader(dependencies: Dependencies) {
         const reader = selected.view === 'personal' ? dependencies.character : dependencies.corporation;
         const result = await abortable(() => reader(user, { characterId: selected.characterId, dataset: spec.dataset, ...(spec.parameters ? { parameters: spec.parameters } : {}) }, signal), signal);
         if (expired()) throw new EveError(timeoutMessage, 504);
-        if (!record(result) || result.characterId !== selected.characterId || result.dataset !== spec.dataset || !overviewDate(result.retrievedAt)) throw new OverviewDataError();
+        if (!record(result) || result.characterId !== selected.characterId || result.dataset !== spec.dataset) throw new OverviewDataError();
+        const retrievedAt = overviewDate(result.retrievedAt);
+        if (!retrievedAt || retrievedAt.length !== 24) throw new OverviewDataError();
         if (selected.view === 'corporation') {
           if (!positiveId(result.corporationId)) throw new OverviewDataError();
           if (corporationId !== undefined && corporationId !== result.corporationId) {
@@ -137,9 +143,9 @@ export function createOverviewReader(dependencies: Dependencies) {
           }
           corporationId = result.corporationId;
         }
-        const prepared = prepareOverviewSummary(spec.id, result.data, selected.view === 'personal');
+        const prepared = prepareOverviewSummary(spec.id, result.data, selected.view === 'personal', Date.parse(retrievedAt));
         const completeness = coverage(result.pagination, spec, selected.view);
-        const metadata = { retrievedAt: overviewDate(result.retrievedAt), cacheExpires: headerDate(result.cacheExpires), cacheControl: cacheControl(result.cacheControl), lastModified: headerDate(result.lastModified) };
+        const metadata = { retrievedAt, cacheExpires: headerDate(result.cacheExpires), cacheControl: cacheControl(result.cacheControl), lastModified: headerDate(result.lastModified) };
         if (expired()) throw new EveError(timeoutMessage, 504);
         const section = (summary: OverviewSummary): OverviewSection => {
           const coverage = summary.partial ? 'partial' : completeness.value;

@@ -50,6 +50,13 @@ export function overviewDate(value: unknown): string | null {
   if (!Number.isFinite(time)) return null;
   return new Date(time).toISOString();
 }
+// Measure order clock skew against the feed that supplied the row. Later
+// requests and report rendering must not extend the one-minute allowance.
+export function latestOrderIssue(retrievedAt: number): number {
+  if (!Number.isFinite(retrievedAt)) return invalid();
+  return retrievedAt + 60_000;
+}
+
 /** Callers supply their validated, normalized source timestamps. */
 export function analyticsCacheFreshness(retrievedAt: string | null, cacheExpires: string | null, evaluatedAt: number): 'fresh' | 'stale' | 'unknown' {
   if (retrievedAt === null || cacheExpires === null || Date.parse(retrievedAt) > evaluatedAt) return 'unknown';
@@ -158,11 +165,11 @@ const ascending = (a: number, b: number) => a - b;
 
 export function summarizeOverview(id: OverviewSectionId, data: unknown, now: number, personal = true): OverviewSummary {
   if (!Number.isFinite(now)) return invalid();
-  const prepared = prepareOverviewSummary(id, data, personal);
+  const prepared = prepareOverviewSummary(id, data, personal, now);
   return typeof prepared === 'function' ? prepared(now) : prepared;
 }
 
-export function prepareOverviewSummary(id: OverviewSectionId, data: unknown, personal = true): PreparedSummary {
+export function prepareOverviewSummary(id: OverviewSectionId, data: unknown, personal: boolean, retrievedAt: number): PreparedSummary {
   if (id === 'wallet') {
     if (!personal) {
       const divisions = rows(data, 'division').sort((a, b) => Number(a.division) - Number(b.division));
@@ -200,18 +207,21 @@ export function prepareOverviewSummary(id: OverviewSectionId, data: unknown, per
     };
   }
   if (id === 'orders') {
-    const all = rows(data, 'order_id');
+    const all = rows(data, 'order_id'), latestIssue = latestOrderIssue(retrievedAt);
+    const expiries: number[] = [];
     for (const row of all) {
       if (typeof row.is_corporation !== 'boolean') return invalid();
       if (personal && row.is_corporation) continue;
       if ((row.is_buy_order !== undefined && typeof row.is_buy_order !== 'boolean') || !money(row.price) || !integer(row.volume_remain) || !integer(row.volume_total) || row.volume_remain > row.volume_total || !integer(row.duration, 1) || row.duration > 365 || (row.escrow !== undefined && !money(row.escrow))) return invalid();
-      date(row.issued);
+      const issued = date(row.issued);
+      if (issued > latestIssue) return invalid();
+      expiries.push(issued + row.duration * 86400000);
     }
     const selected = personal ? all.filter(row => !row.is_corporation) : all;
     // The character-order response has an optional boolean; ESI omits it when false.
     // https://developers.eveonline.com/blog/esi-and-optional-booleans
     const buys = selected.filter(row => row.is_buy_order === true), sells = selected.filter(row => row.is_buy_order !== true);
-    const expiries = selected.map(row => date(row.issued) + Number(row.duration) * 86400000).sort(ascending);
+    expiries.sort(ascending);
     const metrics = [count('Personal buy orders', buys.length), count('Personal sell orders', sells.length), isk('Remaining sell asking value', sum(sells.map(row => notional(row.price as number, row.volume_remain as number)))), isk('Remaining buy bid value', sum(buys.map(row => notional(row.price as number, row.volume_remain as number))))];
     if (buys.every(row => row.escrow !== undefined)) metrics.push(isk('Buy-order escrow', sum(buys.map(row => Number(row.escrow)))));
     if (personal && selected.length !== all.length) metrics.push(count('Corporation orders excluded', all.length - selected.length));

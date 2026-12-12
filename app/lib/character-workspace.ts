@@ -238,9 +238,12 @@ export function createCharacterWorkspaceReader(dependencies: Dependencies) {
       const completedAt = now(), retrievedAt = date(result.retrievedAt);
       const cacheExpires = walletActivityExpiry(result, Date.parse(retrievedAt));
       const freshness = analyticsCacheFreshness(retrievedAt, cacheExpires, completedAt);
-      if (labels && labels.status !== 'unavailable' && (labels.cacheExpires === null || Date.parse(labels.cacheExpires) <= completedAt)) {
-        labels.status = 'partial';
-        labels.message += labels.cacheExpires === null ? ' Public label freshness is unknown.' : ' Public label data has reached its reported cache expiry.';
+      if (labels && labels.status !== 'unavailable') {
+        const labelFreshness = analyticsCacheFreshness(labels.retrievedAt, labels.cacheExpires, completedAt);
+        if (labelFreshness !== 'fresh') {
+          labels.status = 'partial';
+          labels.message += labelFreshness === 'unknown' ? ' Public label freshness is unknown.' : ' Public label data has reached its reported cache expiry.';
+        }
       }
       return { ...blank(selected, completedAt, rendered.coverage === 'complete' && freshness === 'fresh' ? 'ready' : 'partial', rendered.message), ...rendered, ...(labels ? { labels } : {}), retrievedAt, cacheExpires, message: rendered.message + (freshness === 'unknown' ? ' This response has unknown cache freshness; refresh before relying on it.' : freshness === 'stale' ? ' This response has reached its reported cache expiry; refresh before relying on it.' : '') };
     } catch (error) {

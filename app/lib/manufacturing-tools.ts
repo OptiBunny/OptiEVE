@@ -39,7 +39,8 @@ export async function callManufacturingTool(name: string, user: string, args: Re
       default: throw new EveError('Unsupported manufacturing tool.');
     }
   } catch (error) {
-    if (error instanceof ManufacturingInputError || error instanceof ManufacturingCatalogError || error instanceof ManufacturingMarketError) throw new EveError(error.message.slice(0, 500));
+    if (error instanceof ManufacturingMarketError) throw new EveError(error.message.slice(0, 500), error.status);
+    if (error instanceof ManufacturingInputError || error instanceof ManufacturingCatalogError) throw new EveError(error.message.slice(0, 500));
     throw error;
   }
 }

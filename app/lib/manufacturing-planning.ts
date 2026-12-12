@@ -1,7 +1,7 @@
 import { EveError, listConnections, readCharacterData, readCorporationData, readEve } from './eve';
 import { createManufacturingMarketReader } from './manufacturing-market';
 import {
-  createManufacturingAssessment, finalizeManufacturingAssessment, manufacturingAssessmentInputSchema,
+  createManufacturingAssessment, createManufacturingRequest, finalizeManufacturingAssessment, manufacturingAssessmentInputSchema,
   requireManufacturingOwner, prepareManufacturingRecipe,
   validateManufacturingAssessmentInput, manufacturingAbortable, manufacturingExpiryTime, manufacturingSourceFreshness, createManufacturingEvaluationClock,
   type ManufacturingAssessmentInput, type ManufacturingAssessmentDependencies, type ManufacturingPreparedAssessment,
@@ -199,7 +199,8 @@ function splitDepth(quote: Depth | null, requests: number[], side: 'buy_material
 
 export function createManufacturingPlanning(deps: ManufacturingAssessmentDependencies) {
   async function execute(user: string, raw: unknown, combined: boolean, options: { signal?: AbortSignal } = {}) {
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(55000)]) : AbortSignal.timeout(55000);
+    const scope = createManufacturingRequest(options.signal);
+    const { signal } = scope;
     signal.throwIfAborted(); const input = validateManufacturingPlanningInput(raw), clock = createManufacturingEvaluationClock(deps.now), now = clock.now;
     if (!user) throw new EveError('Sign in to the private connector first.', 401);
     const request = requestDependencies({ ...deps, now }, signal), prepared: ManufacturingPreparedAssessment[] = [];
@@ -208,7 +209,7 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
     for (const { blueprintTypeId } of input.jobs) {
       if (!preparedRecipes.has(blueprintTypeId)) preparedRecipes.set(blueprintTypeId, prepareManufacturingRecipe(blueprintTypeId, deps.catalog));
     }
-    const assess = createManufacturingAssessment({ ...request.deps, preparedRecipes, onPrepared: item => prepared.push(item) }, clock);
+    const assess = createManufacturingAssessment({ ...request.deps, preparedRecipes, onPrepared: item => prepared.push(item) }, clock, scope);
     const finalize = (item: ManufacturingPreparedAssessment, at: number) => finalizeManufacturingAssessment(item, at, clock.latestObservedAt);
     for (const job of input.jobs) { const fields = Object.fromEntries(Object.entries(job).filter(([key]) => key !== 'key')); await assess(user, { ...input.context, ...fields }, { signal }); request.check(); assertBounds(prepared); }
     if (prepared.length !== input.jobs.length) throw new EveError('The manufacturing evidence could not be prepared completely.', 502);
@@ -231,7 +232,7 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
     const quote = async (typeId: number, quantity: number | null, side: 'buy_materials' | 'sell_output') => {
       if (quantity === null || quantity === 0 || excluded.length > 2000) return null;
       try { return await manufacturingAbortable(() => request.market.quote({ regionId: input.context.marketRegionId, stationId: input.context.marketStationId, typeId, quantity, side, excludeOrderIds: excluded, ownOrdersComplete: assessments.every(item => item.ownOrdersComplete), maxPages: input.context.maxMarketPages ?? 2 }, { signal }), signal); }
-      catch { request.check(); issues.push(`Combined ${side} depth for type ${typeId} is unavailable.`); return null; }
+      catch (error) { scope.checkFailure(error); request.check(); issues.push(`Combined ${side} depth for type ${typeId} is unavailable.`); return null; }
     };
     const tasks = [...allocation.requirements.values()].flatMap(row => [async () => { quotes.purchase.set(row.typeId, await quote(row.typeId, row.missingQuantity, 'buy_materials')); }, async () => { quotes.held.set(row.typeId, await quote(row.typeId, row.ownedAllocatedQuantity, 'sell_output')); }]);
     tasks.push(...[...outputs.values()].map(row => async () => { quotes.output.set(row.typeId, await quote(row.typeId, row.quantity, 'sell_output')); }));
