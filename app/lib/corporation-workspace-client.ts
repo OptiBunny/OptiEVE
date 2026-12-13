@@ -1,4 +1,4 @@
-import { ConnectionResponseError } from './connection-client';
+import { ConnectionResponseError, readWorkspacePayload } from './connection-client';
 import type { CorporationWorkspace, CorporationWorkspaceColumn, CorporationWorkspaceRequest } from './corporation-workspace-types';
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -135,27 +135,6 @@ export function formatCorporationCell(value: string | number, column: Corporatio
 }
 
 export async function corporationWorkspaceRequest(args: CorporationWorkspaceRequest, signal: AbortSignal): Promise<CorporationWorkspace> {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  signal.addEventListener('abort', abort, { once: true });
-  if (signal.aborted) controller.abort();
-  const timer = setTimeout(abort, 75000);
-  try {
-    const response = await fetch('/api/eve/corporation-workspace', {
-      method: 'POST', cache: 'no-store', signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args),
-    });
-    if (response.status === 401) {
-      void response.body?.cancel().catch(() => {});
-      throw new ConnectionResponseError('Sign in to this private connector to load corporation data.', 401);
-    }
-    let value: unknown;
-    try { value = await response.json(); } catch { throw new ConnectionResponseError('The corporation service returned an unreadable response. Please try again.'); }
-    if (!response.ok) throw new ConnectionResponseError('Corporation data could not be loaded. Please try again or review your connection.', response.status);
-    return corporationWorkspaceResponse(value, args);
-  } catch (error) {
-    if (controller.signal.aborted) throw new ConnectionResponseError(signal.aborted ? 'Corporation request cancelled.' : 'The corporation service took too long to respond. Please try again.');
-    if (error instanceof ConnectionResponseError) throw error;
-    throw new ConnectionResponseError('Could not reach the corporation service. Please try again.');
-  } finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
+  const value = await readWorkspacePayload('corporation', args, signal);
+  return corporationWorkspaceResponse(value, args);
 }

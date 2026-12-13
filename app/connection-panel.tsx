@@ -54,11 +54,33 @@ export default function ConnectionPanel(){
  const navigationState=useRef<{status:ConnectionStatus|null;ready:boolean;tab:WorkspaceDestination}>({status:null,ready:false,tab:'overview'});
  const navigationReady=!!status?.configured&&!statusLoading&&!statusError&&!signedOut&&!busy;
  useLayoutEffect(()=>{navigationState.current={status,ready:navigationReady,tab};return()=>{navigationState.current.ready=false;};},[status,navigationReady,tab,navigationRevision]);
- function selectTab(next:WorkspaceDestination){if(navigationState.current.tab===next&&!handoffRef.current)return;setDisconnectId(null);setNavigationRevision(++navigationEpoch.current);navigationState.current.tab=next;handoffRef.current=null;setHandoff(null);setTab(next);}
+ const workspaceContent=useRef<HTMLDivElement|null>(null);
+ const focusRevision=useRef<number|null>(null);
+ function focusWorkspace(){
+  workspaceContent.current?.focus({preventScroll:true});
+  workspaceContent.current?.scrollIntoView({block:'start'});
+ }
+ // Only move focus after the requested content has committed. Status refreshes
+ // and arrow-key changes in the compact selector must not steal focus.
+ useLayoutEffect(()=>{
+  if(focusRevision.current!==navigationRevision)return;
+  focusRevision.current=null;
+  focusWorkspace();
+ },[navigationRevision]);
+ function selectTab(next:WorkspaceDestination,{keepFocus=false}={}){
+  if(navigationState.current.tab===next&&!handoffRef.current){
+   if(!keepFocus)focusWorkspace();
+   return;
+  }
+  const revision=++navigationEpoch.current;
+  focusRevision.current=keepFocus?null:revision;
+  setDisconnectId(null);setNavigationRevision(revision);navigationState.current.tab=next;handoffRef.current=null;setHandoff(null);setTab(next);
+ }
  const [corporationFeatures,setCorporationFeatures]=useState<string[]>([]);
  const [accessPreset,setAccessPreset]=useState<'character'|'all'|'custom'>('character');
  const [reconnectReview,setReconnectReview]=useState<ReconnectReview|null>(null);
  const accessReview=useRef<HTMLElement|null>(null);
+ const restoreDisconnect=useRef<number|null>(null);
  const requestSequence=useRef(0);
  const reload=useCallback(async()=>{
   setNavigationRevision(++navigationEpoch.current);if(handoffRef.current)setTab('overview');handoffRef.current=null;setHandoff(null);navigationState.current.ready=false;
@@ -111,6 +133,15 @@ export default function ConnectionPanel(){
  }
  function choosePreset(preset:'character'|'all'){if(!status)return;setDisconnectId(null);const selection=connectionAccessPreset(status,preset);setReconnectReview(null);setAccessPreset(preset);setCorporation(selection.corporation);setCorporationFeatures(selection.corporationFeatures);setError('');setNotice('');}
  function reconnect(id:number){if(!status)return;setDisconnectId(null);try{setReconnectReview(reviewReconnect(status,id));setError('');setNotice('');accessReview.current?.focus();accessReview.current?.scrollIntoView({block:'start'});}catch(e){setError((e as Error).message);}}
+ function cancelDisconnect() {
+  restoreDisconnect.current=disconnectId;
+  setDisconnectId(null);
+ }
+ function disconnectKey(event:React.KeyboardEvent<HTMLButtonElement>) {
+  if(event.key!=='Escape')return;
+  event.preventDefault();
+  cancelDisconnect();
+ }
  async function disconnect(id:number) {
   if (id!==disconnectId || busy || statusLoading) return;
   setDisconnectId(null);
@@ -132,6 +163,7 @@ export default function ConnectionPanel(){
   const live=navigationState.current,target=overviewDestination(shortcut);
   if(!target||!live.ready||live.tab!=='overview'||navigationEpoch.current!==callbackEpoch||JSON.stringify(live.status?.characters??[])!==context||!live.status?.characters.some(character=>character.characterId===shortcut.characterId))return;
   const next={shortcut:{sectionId:shortcut.sectionId,characterId:shortcut.characterId,view:shortcut.view},target,context,generation:++navigationEpoch.current};
+  focusRevision.current=next.generation;
   setNavigationRevision(next.generation);handoffRef.current=next;navigationState.current.tab=target.destination;setHandoff(next);setTab(target.destination);
  }
  const features=status?.corporationFeatures??[];
@@ -141,7 +173,9 @@ export default function ConnectionPanel(){
  return <main className="shell">
   <header><div className="brand"><span className="mark">O</span><span>Opti<span className="muted">EVE</span></span></div><span className="badge">PRIVATE · READ ONLY</span></header>
   <section className="hero"><p className="eyebrow">YOUR OPERATIONS, CONNECTED</p><h1>Your EVE operations,<br/>at a glance.</h1><p className="intro">A private overview of your finances, training and work in progress. Connect your characters and bring the details into the conversation.</p><a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a></section>
+  <button type="button" className="workspace-skip" onClick={focusWorkspace}>Skip to workspace content</button>
   <WorkspaceNavigation current={tab} select={selectTab}/>
+  <div ref={workspaceContent} className="workspace-content" role="region" aria-label="Workspace content" tabIndex={-1}>
   {!handoffIsCurrent&&<p className="overview-state" role="status">Connection selection changed. Open the overview or choose a workspace again.</p>}
   {error&&<div className="alert" role="alert">{error}</div>}{notice&&<div className="notice" role="status">{notice}</div>}
   {statusError&&<div className="alert" role="alert"><p>{statusError}</p>{signedOut&&<a className="button secondary" href="/signin-with-chatgpt?return_to=%2F" target="_top">Sign in with ChatGPT</a>} <button className="small" disabled={statusLoading||busy} onClick={()=>void reload()}>Try again</button></div>}
@@ -195,14 +229,22 @@ export default function ConnectionPanel(){
     {disconnectId===c.characterId?<div>
      <p className="alert" role="alert" id="disconnect-warning">Disconnect {c.name} (character {c.characterId})? This will permanently erase this character’s saved wallet history from OptiEVE and cancel all your pending sign-ins. It will leave your EVE account unchanged.</p>
      <div className="character-actions">
-      <button className="small" disabled={busy||statusLoading} onClick={()=>setDisconnectId(null)}>Cancel</button>
-      <button className="small" aria-describedby="disconnect-warning" disabled={busy||statusLoading} onClick={()=>void disconnect(c.characterId)}>Disconnect and erase history</button>
+      <button className="small" autoFocus aria-describedby="disconnect-warning" disabled={busy||statusLoading} onKeyDown={disconnectKey} onClick={cancelDisconnect}>Cancel</button>
+      <button className="small" aria-describedby="disconnect-warning" disabled={busy||statusLoading} onKeyDown={disconnectKey} onClick={()=>void disconnect(c.characterId)}>Disconnect and erase history</button>
      </div>
     </div>:<div className="character-actions">
      <button className="small" aria-label={'Reconnect '+c.name} disabled={busy||statusLoading} onClick={()=>reconnect(c.characterId)}>Reconnect</button>
-     <button className="small" aria-label={'Disconnect '+c.name} disabled={busy||statusLoading} onClick={()=>{setDisconnectId(c.characterId);setError('');setNotice('');}}>Disconnect</button>
+     <button className="small" aria-label={'Disconnect '+c.name} disabled={busy||statusLoading}
+      ref={button=>{
+       if(button&&restoreDisconnect.current===c.characterId){
+        restoreDisconnect.current=null;
+        button.focus();
+       }
+      }}
+      onClick={()=>{setDisconnectId(c.characterId);setError('');setNotice('');}}>Disconnect</button>
     </div>}
    </div>)}<p>In ChatGPT, select <strong>OptiEVE</strong> from your personal plugins. Then ask: “Summarize my market orders and inventory.”</p><a className="text-link" href="https://chatgpt.com/plugins" target="_blank" rel="noreferrer">Open ChatGPT Plugins ↗</a></section></div></div>}
+  </div>
   <footer>Check source and report timestamps when reading freshness and schedules. Connected through CCP’s ESI API · Access credentials stay encrypted on the server · <a href="https://developers.eveonline.com/authorized-apps" target="_blank" rel="noreferrer">Manage EVE authorization ↗</a></footer>
   </main>;
 }

@@ -85,8 +85,19 @@ export default function BlueprintAnalyticsPanel({ characters, openConnections }:
   }
   const collection = result && isCollection(result) ? result : null, single = result && !isCollection(result) ? result : null;
   const term = query.trim().toLowerCase();
-  const matching = useMemo(() => (result?.blueprints ?? []).filter(row => (kind === 'all' || kind === row.kind) && `${row.name} ${row.typeId}`.toLowerCase().includes(term)).sort((a, b) =>
-    (sort === 'material' ? b.materialEfficiency - a.materialEfficiency : sort === 'time' ? b.timeEfficiency - a.timeEfficiency : 0) || a.name.localeCompare(b.name) || a.typeId - b.typeId || a.row - b.row), [result, term, kind, sort]);
+  // The client validates that each type has one label shared by its records and type counts.
+  const byName = useMemo(() => [...(result?.blueprints ?? [])].sort((a, b) =>
+    a.name.localeCompare(b.name) || a.typeId - b.typeId || a.row - b.row), [result]);
+  const matching = useMemo(() => {
+    if (!result || (!term && kind === 'all' && sort === 'name')) return byName;
+    const ids = term ? new Set(result.typeCounts.filter(row =>
+      `${row.name} ${row.typeId}`.toLowerCase().includes(term)).map(row => row.typeId)) : null;
+    const rows = byName.filter(row => (kind === 'all' || kind === row.kind) && (!ids || ids.has(row.typeId)));
+    // Stable sorting preserves the name, type and row order for tied efficiencies.
+    if (sort === 'material') rows.sort((a, b) => b.materialEfficiency - a.materialEfficiency);
+    if (sort === 'time') rows.sort((a, b) => b.timeEfficiency - a.timeEfficiency);
+    return rows;
+  }, [byName, result, term, kind, sort]);
   const shown = matching.slice(offset, offset + 100);
   if (!characters.length) return <section className="panel"><h2>Blueprint analytics</h2><p>Connect a character to explore its blueprint composition and reported efficiency.</p><button className="button secondary" onClick={openConnections}>Set up a connection</button></section>;
   return <section aria-labelledby="blueprint-analytics-heading"><div className="overview-heading"><div><p className="eyebrow">BLUEPRINT LIBRARY · READ ONLY</p><h2 id="blueprint-analytics-heading">Blueprint analytics</h2></div><button className="small" onClick={openConnections}>Manage connections</button></div>

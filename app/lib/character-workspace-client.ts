@@ -1,4 +1,4 @@
-import { ConnectionResponseError } from './connection-client';
+import { ConnectionResponseError, readWorkspacePayload } from './connection-client';
 import type { CharacterWorkspace, CharacterWorkspaceRequest } from './character-workspace-types';
 
 const industryViews = ['blueprints', 'research', 'planets', 'mining'];
@@ -190,28 +190,6 @@ export function formatCharacterValue(value: string | number, item: CharacterWork
 export async function characterWorkspaceRequest(args: CharacterWorkspaceRequest, signal: AbortSignal): Promise<CharacterWorkspace> {
   const workspace = workspaceName(args);
   if (!request(args)) throw new ConnectionResponseError(`Choose a connected character and a supported ${workspace} view.`);
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  signal.addEventListener('abort', abort, { once: true });
-  if (signal.aborted) controller.abort();
-  const timer = setTimeout(abort, 75000);
-  try {
-    controller.signal.throwIfAborted();
-    const response = await fetch('/api/eve/character-workspace', {
-      method: 'POST', cache: 'no-store', signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args),
-    });
-    if (response.status === 401) {
-      void response.body?.cancel().catch(() => {});
-      throw new ConnectionResponseError(`Sign in to this private connector to load ${workspace} data.`, 401);
-    }
-    let value: unknown;
-    try { value = await response.json(); } catch { throw new ConnectionResponseError(`The ${workspace} service returned an unreadable response. Please try again.`); }
-    if (!response.ok) throw new ConnectionResponseError(`${workspace === 'industry' ? 'Industry' : 'Reputation'} data could not be loaded. Please try again or review your connection.`, response.status);
-    return characterWorkspaceResponse(value, args);
-  } catch (error) {
-    if (controller.signal.aborted) throw new ConnectionResponseError(signal.aborted ? `${workspace === 'industry' ? 'Industry' : 'Reputation'} request cancelled.` : `The ${workspace} service took too long to respond. Please try again.`);
-    if (error instanceof ConnectionResponseError) throw error;
-    throw new ConnectionResponseError(`Could not reach the ${workspace} service. Please try again.`);
-  } finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
+  const value = await readWorkspacePayload(workspace, args, signal);
+  return characterWorkspaceResponse(value, args);
 }

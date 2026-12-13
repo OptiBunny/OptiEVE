@@ -24,7 +24,14 @@ export function BlueprintReconciliationProgressView({ value }: { value: Blueprin
 export default function BlueprintReconciliationPanel({ result }: { result: BlueprintReconciliation }) {
   const [query, setQuery] = useState(''), [copy, setCopy] = useState('all'), [offset, setOffset] = useState(0), [typeOffset, setTypeOffset] = useState(0), [typeQuery, setTypeQuery] = useState(''), [conflictOffset, setConflictOffset] = useState(0);
   const term = query.trim().toLowerCase();
-  const matching = useMemo(() => result.assetsOnly.filter(row => (copy === 'all' || copy === row.copyStatus) && `${row.name} ${row.typeId}`.toLowerCase().includes(term)).sort((a, b) => a.name.localeCompare(b.name) || a.typeId - b.typeId || a.row - b.row), [result.assetsOnly, term, copy]);
+  const byName = useMemo(() => [...result.assetsOnly].sort((a, b) =>
+    a.name.localeCompare(b.name) || a.typeId - b.typeId || a.row - b.row), [result.assetsOnly]);
+  const matching = useMemo(() => {
+    if (!term && copy === 'all') return byName;
+    const ids = term ? new Set(result.typeCounts.filter(row => row.assetOnlyRecords > 0 &&
+      `${row.name} ${row.typeId}`.toLowerCase().includes(term)).map(row => row.typeId)) : null;
+    return byName.filter(row => (copy === 'all' || copy === row.copyStatus) && (!ids || ids.has(row.typeId)));
+  }, [byName, result.typeCounts, term, copy]);
   const typeTerm = typeQuery.trim().toLowerCase();
   const matchingTypes = useMemo(() => result.typeCounts.filter(row => `${row.name} ${row.typeId}`.toLowerCase().includes(typeTerm)), [result.typeCounts, typeTerm]);
   const conflicts = useMemo(() => result.relationships.filter(row => row.status === 'conflict'), [result.relationships]);

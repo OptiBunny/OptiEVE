@@ -9,10 +9,10 @@ const groups = [
 ] as const;
 export type WorkspaceDestination = typeof groups[number]['items'][number]['key'];
 
-export default function WorkspaceNavigation({ current, select }: { current: WorkspaceDestination; select: (destination: WorkspaceDestination) => void }) {
+export default function WorkspaceNavigation({ current, select }: { current: WorkspaceDestination; select: (destination: WorkspaceDestination, options?: { keepFocus: boolean }) => void }) {
   const id = useId(), destinations = groups.flatMap<{ key: WorkspaceDestination; label: string }>(group => [...group.items]), active = destinations.find(item => item.key === current) ?? destinations[0];
   return <nav className="workspace-nav" aria-label="OptiEVE workspace">
-    <div className="workspace-nav-compact"><label htmlFor={id + '-select'}>Workspace view</label><select id={id + '-select'} value={active.key} onChange={event => { const destination = destinations.find(item => item.key === event.target.value); if (destination) select(destination.key); }}>
+    <div className="workspace-nav-compact"><label htmlFor={id + '-select'}>Workspace view</label><select id={id + '-select'} value={active.key} onChange={event => { const destination = destinations.find(item => item.key === event.target.value); if (destination) select(destination.key, { keepFocus: true }); }}>
       {groups.map(group => <optgroup key={group.label} label={group.label}>{group.items.map(item => <option key={item.key} value={item.key}>{item.label}</option>)}</optgroup>)}
     </select></div>
     <div className="workspace-nav-groups">{groups.map((group, index) => <div className="workspace-nav-group" key={group.label} role="group" aria-labelledby={id + '-group-' + index}>

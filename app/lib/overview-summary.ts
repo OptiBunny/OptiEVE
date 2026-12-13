@@ -48,7 +48,9 @@ export function overviewDate(value: unknown): string | null {
   if (offset && (Number(offset[1]) > 23 || Number(offset[2]) > 59)) return null;
   const time = Date.parse(value);
   if (!Number.isFinite(time)) return null;
-  return new Date(time).toISOString();
+  // Converting an offset near the year bounds can produce a signed six-digit UTC year.
+  const utc = new Date(time).toISOString();
+  return utc.length === 24 ? utc : null;
 }
 // Measure order clock skew against the feed that supplied the row. Later
 // requests and report rendering must not extend the one-minute allowance.

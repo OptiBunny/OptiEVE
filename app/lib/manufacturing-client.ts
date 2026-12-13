@@ -90,29 +90,55 @@ export function manufacturingResponse(value: unknown, request: ManufacturingRequ
 }
 
 export async function manufacturingRequest(request: ManufacturingRequest, signal: AbortSignal): Promise<ManufacturingResponse> {
-  const controller = new AbortController(), cancel = () => controller.abort();
+  if (signal.aborted) throw new ManufacturingResponseError('Manufacturing request cancelled.');
+  const controller = new AbortController();
+  let cancel!: () => void;
+  const interrupted = new Promise<never>((_, reject) => {
+    cancel = () => { controller.abort(); reject(controller.signal.reason); };
+  });
   // Cleanup must not delay a known refusal or replace its actionable error.
   const cancelBody = (response: Response) => { try { void response.body?.cancel().catch(() => {}); } catch {} };
-  signal.addEventListener('abort', cancel, { once: true }); if (signal.aborted) cancel();
+  signal.addEventListener('abort', cancel, { once: true });
   const timeout = setTimeout(cancel, 65000);
-  try {
-    const response = await fetch('/api/eve/manufacturing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), cache: 'no-store', signal: controller.signal });
-    if (response.status === 401) { cancelBody(response); throw new ManufacturingResponseError('Sign in to the private app before loading manufacturing data.', 401); }
-    const length = response.headers.get('content-length'); if (length && Number(length) > 2 * 1024 * 1024) { cancelBody(response); throw new ManufacturingResponseError('The manufacturing response exceeded the display limit.'); }
-    const reader = response.body?.getReader(); if (!reader) throw new ManufacturingResponseError('Manufacturing returned an unreadable response.');
-    const decoder = new TextDecoder('utf-8', { fatal: true }); let body = '', bytes = 0, done = false;
-    try { while (true) { const part = await reader.read(); if (part.done) { done = true; break; } bytes += part.value.byteLength; if (bytes > 2 * 1024 * 1024) throw new ManufacturingResponseError('The manufacturing response exceeded the display limit.'); body += decoder.decode(part.value, { stream: true }); } body += decoder.decode(); }
-    finally {
-      if (!done) { try { void reader.cancel().catch(() => {}); } catch {} }
-      try { reader.releaseLock(); } catch {}
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined, done = false;
+  async function load() {
+    const response = await fetch('/api/eve/manufacturing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), cache: 'no-store', signal: controller.signal, redirect: 'error' });
+    if (controller.signal.aborted || (!response.ok && (response.status < 400 || response.status === 401 || response.status >= 500))) {
+      cancelBody(response);
+      controller.signal.throwIfAborted();
+      if (response.status === 401) throw new ManufacturingResponseError('Sign in to the private app before loading manufacturing data.', 401);
+      throw new ManufacturingResponseError('The manufacturing service is unavailable. Try again.', response.status);
     }
+    const length = response.headers.get('content-length'); if (length && Number(length) > 2 * 1024 * 1024) { cancelBody(response); throw new ManufacturingResponseError('The manufacturing response exceeded the display limit.'); }
+    reader = response.body?.getReader(); if (!reader) throw new ManufacturingResponseError('Manufacturing returned an unreadable response.');
+    const decoder = new TextDecoder('utf-8', { fatal: true }); let body = '', bytes = 0;
+    while (true) {
+      const part = await reader.read();
+      controller.signal.throwIfAborted();
+      if (part.done) { done = true; break; }
+      bytes += part.value.byteLength;
+      if (bytes > 2 * 1024 * 1024) throw new ManufacturingResponseError('The manufacturing response exceeded the display limit.');
+      body += decoder.decode(part.value, { stream: true });
+    }
+    body += decoder.decode();
     let value: unknown; try { value = JSON.parse(body); } catch { throw new ManufacturingResponseError('Manufacturing returned an unreadable response.'); }
-    if (!response.ok) throw new ManufacturingResponseError(record(value) && typeof value.error === 'string' && value.error.length <= 512 ? value.error : 'Manufacturing could not be loaded. Try again.', response.status);
-    if (controller.signal.aborted) throw new ManufacturingResponseError('Manufacturing request cancelled.');
+    if (!response.ok) throw new ManufacturingResponseError(record(value) && typeof value.error === 'string' && value.error.trim() && value.error.length <= 512 ? value.error : 'Manufacturing could not be loaded. Try again.', response.status);
     return manufacturingResponse(value, request);
+  }
+  try {
+    const result = await Promise.race([load(), interrupted]);
+    controller.signal.throwIfAborted();
+    return result;
   } catch (error) {
     if (controller.signal.aborted) throw new ManufacturingResponseError(signal.aborted ? 'Manufacturing request cancelled.' : 'Manufacturing took too long. Reduce the selection and try again.');
     if (error instanceof ManufacturingResponseError) throw error;
     throw new ManufacturingResponseError('Could not reach the manufacturing service. Try again.');
-  } finally { clearTimeout(timeout); signal.removeEventListener('abort', cancel); }
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener('abort', cancel);
+    if (reader) {
+      if (!done) { try { void reader.cancel().catch(() => {}); } catch {} }
+      try { reader.releaseLock(); } catch {}
+    }
+  }
 }

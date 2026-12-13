@@ -104,6 +104,87 @@ export class ConnectionResponseError extends Error {
   constructor(message: string, readonly status = 0) { super(message); }
 }
 
+type DashboardWorkspace = 'overview' | 'reputation' | 'industry' | 'corporation';
+
+function workspaceFailure(workspace: DashboardWorkspace, status: number, json: boolean): ConnectionResponseError {
+  const subject = workspace === 'overview' ? 'your overview' : `${workspace} data`;
+  const messages: Record<number, string> = {
+    400: 'Check the selected character and view, then try again.',
+    401: `Sign in to this private connector to load ${subject}.`,
+    403: 'Access was denied. Review the character’s read permissions and any required corporation roles.',
+    404: 'Reload connection status and check the selected character before trying again.',
+    409: 'The connection changed. Reload connection status before trying again.',
+    429: 'Too many requests. Wait before trying again.',
+    504: `The ${workspace} service took too long to respond. Please try again.`,
+  };
+  const fallback = json ? `Could not load ${subject}. Please try again or review your connection.`
+    : `The ${workspace} service returned an unreadable response. Please try again.`;
+  return new ConnectionResponseError(messages[status] ?? fallback, status);
+}
+
+// These panels share a deadline and transport, but keep their own selection and result checks.
+export async function readWorkspacePayload(workspace: DashboardWorkspace, args: unknown, signal: AbortSignal): Promise<unknown> {
+  const path = workspace === 'overview' ? 'overview' : workspace === 'corporation' ? 'corporation-workspace' : 'character-workspace';
+  const cancelled = () => new ConnectionResponseError(`${workspace[0].toUpperCase()}${workspace.slice(1)} request cancelled.`);
+  if (signal.aborted) throw cancelled();
+  const controller = new AbortController();
+  let abort: () => void = () => {};
+  const interrupted = new Promise<never>((_, reject) => {
+    abort = () => { controller.abort(); reject(controller.signal.reason); };
+  });
+  signal.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, 75000);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let complete = false;
+  async function read() {
+    const response = await fetch('/api/eve/' + path, {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args),
+    });
+    const json = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json';
+    // A transport may still deliver headers after the UI has stopped waiting.
+    if (controller.signal.aborted || !response.ok || !response.body || !json) {
+      void response.body?.cancel().catch(() => {});
+      throw workspaceFailure(workspace, response.status, json && !response.ok);
+    }
+    reader = response.body.getReader();
+    const limit = 4 * 1024 * 1024;
+    let bytes = new Uint8Array(16384), size = 0;
+    for (;;) {
+      const part = await reader.read();
+      controller.signal.throwIfAborted();
+      if (part.done) { complete = true; break; }
+      const required = size + part.value.byteLength;
+      if (required > limit) throw new ConnectionResponseError(`The ${workspace} response was too large. Please try again.`);
+      if (required > bytes.byteLength) {
+        const expanded = new Uint8Array(Math.min(limit, Math.max(required, bytes.byteLength * 2)));
+        expanded.set(bytes.subarray(0, size));
+        bytes = expanded;
+      }
+      bytes.set(part.value, size);
+      size = required;
+    }
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size))) as unknown;
+  }
+  try {
+    const value = await Promise.race([read(), interrupted]);
+    controller.signal.throwIfAborted();
+    return value;
+  } catch (error) {
+    if (controller.signal.aborted) throw signal.aborted ? cancelled() : new ConnectionResponseError(`The ${workspace} service took too long to respond. Please try again.`);
+    if (error instanceof ConnectionResponseError) throw error;
+    if (reader) throw new ConnectionResponseError(`The ${workspace} service returned an unreadable response. Please try again.`);
+    throw new ConnectionResponseError(`Could not reach the ${workspace} service. Please try again.`);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+    if (reader) {
+      if (!complete) void reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -151,33 +232,66 @@ export function signInUrl(value: unknown, clientId: string, scopes: readonly str
 
 export async function connectionRequest(path: 'status' | 'config' | 'connect' | 'disconnect', body?: unknown): Promise<unknown> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
-  try {
+  const guidance = path === 'disconnect' ? 'The character and saved history may already have been removed from this app. Reload the page to check before trying again.'
+    : path === 'config' ? 'The Client ID may already have been saved. Reload the page to check before trying again.'
+    : path === 'connect' ? 'A sign-in may be pending. Reload the page before trying again.'
+    : 'Please try again.';
+  // A transport can ignore abort, including after it has sent the headers.
+  let expire!: () => void;
+  const deadline = new Promise<never>((_, reject) => {
+    expire = () => { controller.abort(); reject(controller.signal.reason); };
+  });
+  const timer = setTimeout(expire, 15000);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined, complete = false;
+  async function load() {
     const response = await fetch('/api/eve/' + path, {
-      cache: 'no-store', signal: controller.signal,
+      cache: 'no-store', signal: controller.signal, redirect: 'error',
       ...(body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     });
-    if (response.status === 401) {
-      // Release an unread gateway response without retaining its private body.
-      void response.body?.cancel().catch(() => {});
-      throw new ConnectionResponseError('Sign in to this private connector to load your connection.', 401);
+    if (controller.signal.aborted || (!response.ok && (response.status < 400 || response.status === 401 || response.status >= 500))) {
+      try { void response.body?.cancel().catch(() => {}); } catch {}
+      controller.signal.throwIfAborted();
+      if (response.status === 401) throw new ConnectionResponseError('Sign in to this private connector to load your connection.', 401);
+      throw new ConnectionResponseError(`The connection service is unavailable or returned an unreadable response. ${guidance}`, response.status);
     }
     let value: unknown;
-    try { value = await response.json(); }
-    catch {
-      if (controller.signal.aborted) throw new ConnectionResponseError('The connection service took too long to respond. Please try again.');
-      throw new ConnectionResponseError('The connection service returned an unreadable response. Please try again.', response.status);
+    try {
+      reader = response.body?.getReader();
+      if (!reader) value = await response.json();
+      else {
+        const decoder = new TextDecoder('utf-8', { fatal: true });
+        let text = '';
+        while (true) {
+          const part = await reader.read();
+          controller.signal.throwIfAborted();
+          if (part.done) { complete = true; break; }
+          text += decoder.decode(part.value, { stream: true });
+        }
+        value = JSON.parse(text + decoder.decode());
+      }
+    } catch {
+      throw new ConnectionResponseError(`The connection service returned an unreadable response. ${guidance}`, response.status);
     }
     if (!response.ok) {
       const message = record(value) && typeof value.error === 'string' && value.error.trim() && value.error.length <= 512
-        ? value.error : 'The request could not be completed. Please try again.';
+        ? value.error : `The request could not be completed. ${guidance}`;
       throw new ConnectionResponseError(message, response.status);
     }
     return value;
+  }
+  try {
+    const value = await Promise.race([load(), deadline]);
+    controller.signal.throwIfAborted();
+    return value;
   } catch (error) {
+    if (controller.signal.aborted) throw new ConnectionResponseError(`The connection service took too long to respond. ${guidance}`);
     if (error instanceof ConnectionResponseError) throw error;
-    throw new ConnectionResponseError(controller.signal.aborted
-      ? 'The connection service took too long to respond. Please try again.'
-      : 'Could not reach the connection service. Please try again.');
-  } finally { clearTimeout(timer); }
+    throw new ConnectionResponseError(`Could not reach the connection service. ${guidance}`);
+  } finally {
+    clearTimeout(timer);
+    if (reader) {
+      if (!complete) { try { void reader.cancel().catch(() => {}); } catch {} }
+      try { reader.releaseLock(); } catch {}
+    }
+  }
 }
