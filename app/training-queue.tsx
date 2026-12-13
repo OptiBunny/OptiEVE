@@ -1,5 +1,6 @@
 'use client';
 import { useId, useState } from 'react';
+import useTablePagination from './use-table-pagination';
 import { CountBars, QueueTimeline } from './analytics-charts';
 import TrainingCoverage from './training-queue-coverage';
 import type { CharacterQueueAnalytics, CharacterQueueEntry } from './lib/character-analytics-types';
@@ -46,7 +47,8 @@ export default function TrainingQueue({ queue }: { queue: CharacterQueueAnalytic
     if (date && (row.finishAt === null || new Date(row.finishAt).toISOString().slice(0, 10) !== date)) return false;
     return (row.name + ' ' + row.typeId).toLowerCase().includes(query.trim().toLowerCase());
   });
-  const currentPage = Math.min(page, Math.max(0, Math.ceil(matching.length / 100) - 1)), offset = currentPage * 100, shown = matching.slice(offset, offset + 100);
+  const currentPage = Math.min(page, Math.max(0, Math.ceil(matching.length / 100) - 1)), offset = currentPage * 100;
+  const { table, shown, previous, next } = useTablePagination(matching, offset, value => setPage(value / 100));
   const selectDay = (next: string) => { setDate(next); setFilter('next30d'); setQuery(''); setPage(0); };
   return <div className="analytics-section">
     <dl className="overview-metrics"><div><dt>Reported entries</dt><dd>{queue.entryCount}</dd></div><div><dt>Next planned finish (UTC)</dt><dd className="analytics-date">{time(queue.nextPlannedFinishAt)}</dd></div><div><dt>Last reported future finish (UTC)</dt><dd className="analytics-date">{time(queue.lastPlannedFinishAt)}</dd></div></dl>
@@ -60,10 +62,10 @@ export default function TrainingQueue({ queue }: { queue: CharacterQueueAnalytic
       <div><label htmlFor={id + '-date'}>Date from the 30-day chart</label><select id={id + '-date'} value={date} onChange={event => { if (event.target.value) selectDay(event.target.value); else { setDate(''); setPage(0); } }}><option value="">Any date in the selected group</option>{schedule.daily.map(row => <option key={row.date} value={row.date}>{row.date} UTC · {row.entries} entries</option>)}</select></div>
       <div><label htmlFor={id + '-query'}>Skill name or type ID</label><input id={id + '-query'} type="search" maxLength={200} value={query} onChange={event => { setQuery(event.target.value); setPage(0); }}/></div>
     </div>
-    <p className="overview-state" role="status">{matching.length} matching entries. Timeline shows the first {Math.min(20, matching.length)} in reported queue order; table shows {shown.length ? offset + 1 : 0}–{offset + shown.length}.</p>
+    <p id={id + '-range'} className="overview-state" role="status">{matching.length} matching entries. Timeline shows the first {Math.min(20, matching.length)} in reported queue order; table shows {shown.length ? offset + 1 : 0}–{offset + shown.length}.</p>
     <QueueTimeline entries={matching}/>
-    <div className="workspace-table-scroll" tabIndex={0} role="region" aria-label="Filtered training queue dates"><table className="workspace-table"><caption>Matching queue entries · reported order and exact UTC dates</caption><thead><tr><th scope="col">Position</th><th scope="col">Skill</th><th scope="col">Target level</th><th scope="col">Start (UTC)</th><th scope="col">Finish (UTC)</th><th scope="col">Schedule group</th></tr></thead><tbody>{shown.map(row => <tr key={row.position}><td>{row.position + 1}</td><th scope="row">{row.name}<br/><small>Type {row.typeId}</small></th><td>{row.finishedLevel}</td><td>{time(row.startAt)}</td><td>{time(row.finishAt)}</td><td>{bucketLabels[bucketFor(row, asOf)]}</td></tr>)}</tbody></table></div>
+    <div ref={table} className="workspace-table-scroll" tabIndex={0} role="region" aria-label="Filtered training queue dates" aria-describedby={id + '-range'}><table className="workspace-table"><caption>Matching queue entries · reported order and exact UTC dates</caption><thead><tr><th scope="col">Position</th><th scope="col">Skill</th><th scope="col">Target level</th><th scope="col">Start (UTC)</th><th scope="col">Finish (UTC)</th><th scope="col">Schedule group</th></tr></thead><tbody>{shown.map(row => <tr key={row.position}><td>{row.position + 1}</td><th scope="row">{row.name}<br/><small>Type {row.typeId}</small></th><td>{row.finishedLevel}</td><td>{time(row.startAt)}</td><td>{time(row.finishAt)}</td><td>{bucketLabels[bucketFor(row, asOf)]}</td></tr>)}</tbody></table></div>
     {!matching.length && <p className="overview-state">No returned queue entries match these filters.</p>}
-    <div className="analytics-pagination"><button className="small" disabled={currentPage === 0} onClick={() => setPage(Math.max(0, currentPage - 1))}>Previous 100 queue entries</button><span>Page {currentPage + 1} of {Math.max(1, Math.ceil(matching.length / 100))}</span><button className="small" disabled={offset + 100 >= matching.length} onClick={() => setPage(currentPage + 1)}>Next 100 queue entries</button></div>
+    <div className="analytics-pagination"><button className="small" {...previous}>Previous 100 queue entries</button><span>Page {currentPage + 1} of {Math.max(1, Math.ceil(matching.length / 100))}</span><button className="small" {...next}>Next 100 queue entries</button></div>
   </div>;
 }

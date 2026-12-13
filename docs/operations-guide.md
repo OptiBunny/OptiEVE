@@ -132,7 +132,7 @@ Review **Application details & read scopes** and register the selected scopes in
 
 Use **Reconnect** beside a saved character to review and retain that character's existing supported read permissions. This preserves older character scope subsets and partial corporation groups without silently adding new permissions. Selecting Reconnect opens a review; it does not start authorization. Continue only after reviewing the displayed scope set, and choose that same character on EVE's sign-in page. If another tab changes the saved permissions or application, reload Connections and review the current selection again. A different character or unexpected permissions from EVE stop the reconnect. Choose a new preset explicitly when you want to change access instead.
 
-You can edit the Client ID when no characters are connected. Changing it cancels pending sign-ins for the previous application. If a redirect fails after you save, check the displayed ID before trying again. Disconnecting a character permanently deletes its saved wallet history when you confirm. Choose **Cancel** to preserve the connection and history.
+You can edit the Client ID when no characters are connected. Changing it cancels pending sign-ins for the previous application. If a redirect fails after you save, check the displayed ID before trying again. Confirming **Disconnect and erase history** removes the character’s connection and saved wallet history and cancels all your pending sign-ins in this hosted instance only. Other copies and the grant at EVE are unaffected. Choose **Cancel** to preserve the connection and history.
 
 | Option in Advanced corporation permissions | EVE read scopes | Access and coverage |
 | --- | --- | --- |

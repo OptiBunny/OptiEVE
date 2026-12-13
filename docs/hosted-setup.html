@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-FXRhbeQI4Xr7g9ff2luMmIs9sw/RA6uGPycIUb7PVnU='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Connect OptiEVE to ChatGPT</title>
+<style>
+:root{color-scheme:dark;--ink:#f2f7fb;--teal:#70ecd1;--dim:#b3c5d2;--edge:#2e4559;--panel:#101e2b}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:radial-gradient(ellipse at 82% 0,#163542,transparent 58%),#08121d;font:1rem/1.53 "Segoe UI",system-ui,sans-serif;min-height:100vh}
+main{width:min(68rem,94%);margin:auto;padding:2.1rem 0}
+header,footer,.row,.controls{display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:.55rem;font-size:1.35rem;font-weight:650;letter-spacing:-.03em}
+.logo svg{width:2.1rem;height:2.1rem}
+.logo b{color:var(--teal)}
+.tag,.count{font-size:.82rem;letter-spacing:.1em;color:var(--teal);font-weight:650;text-transform:uppercase}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(2rem,4vw,3rem);line-height:1.14;letter-spacing:-.04em;margin:2.25rem 0 .6rem}
+h2{font-size:clamp(1.45rem,3vw,2rem);line-height:1.2;letter-spacing:-.025em;margin:.32rem 0 1rem}
+h3{font-size:1.04rem;margin-bottom:.3rem}
+a{color:var(--teal);text-underline-offset:.2em}
+strong{color:var(--ink)}p,li,summary,footer{color:var(--dim)}p,li,textarea,input,code{overflow-wrap:anywhere}
+nav{display:grid;grid-template-columns:repeat(4,1fr);margin:1.9rem 0 1rem;gap:.6rem}
+button,input,textarea{font:inherit;color:inherit;border:1px solid var(--edge);border-radius:.55rem}
+button,summary{cursor:pointer}
+button{padding:.68rem 1rem;min-height:2.8rem;background:#1a3042;font-weight:600}
+button:disabled{opacity:.55;cursor:default}
+button:hover:enabled,summary:hover{color:white;border-color:var(--teal)}
+button[aria-current=step],.primary{background:var(--teal);color:#08211f;border-color:var(--teal)}
+button[aria-current=step]:hover:enabled,.primary:hover:enabled{color:#08211f;background:#a0f4e3}
+button:focus-visible,input:focus-visible,textarea:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #ffd497;outline-offset:3px}
+nav button{text-align:left;display:flex;gap:.6rem;align-items:center}
+nav span{font-size:.9em;font-variant-numeric:tabular-nums}
+article{border:1px solid var(--edge);border-radius:1rem;background:var(--panel);padding:clamp(1rem,3.8vw,2.4rem)}
+.layout{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(0,1fr);gap:clamp(1rem,4vw,3.25rem)}
+aside{border-left:1px solid var(--edge);padding-left:1.5rem}aside p,aside h3+ul{margin:0 0 1rem}
+ul,ol{padding-left:1.45rem;margin:.5rem 0 1rem}li+li{margin-top:.65rem}li::marker{font-weight:bold;color:var(--teal)}
+.row{margin:1rem 0 .55rem}label{font-weight:650}
+textarea,input{width:100%;display:block;background:#08141f;padding:.85rem;border-color:#466178}
+textarea{resize:vertical;min-height:7rem;line-height:1.45}
+textarea[readonly],input[readonly]{color:#dbedf2}
+.feedback{color:var(--teal);margin:.4rem 0;font-weight:500;min-height:1.55rem}
+.feedback.bad{color:#ffcca4}
+.controls{border-top:1px solid var(--edge);margin-top:1.35rem;padding-top:1.3rem}
+details{margin-top:1.15rem}summary{font-weight:600}details p{padding:.5rem 0 0}
+footer{font-size:.92rem;margin:1.4rem 0}
+[hidden]{display:none!important}
+@media(max-width:48rem){.layout{grid-template-columns:minmax(0,1fr)}aside{border-top:1px solid var(--edge);border-left:none;padding:1rem 0 0}nav{grid-template-columns:1fr 1fr;gap:.45rem;margin-top:1.1rem}nav button{padding:.55rem .65rem;gap:.4rem}main{padding:1rem 0}h1{margin-top:1.25rem}.controls{margin-top:.75rem}input,textarea{min-width:0}}
+@media(forced-colors:active){button[aria-current=step]{outline:3px solid Highlight}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="logo"><svg viewBox="0 0 40 40" aria-hidden="true" fill="none" stroke="#70ecd1"><circle cx="20" cy="20" r="13" stroke-width="4"/><ellipse cx="20" cy="20" rx="21" ry="7" transform="rotate(-39 20 20)" stroke-width="2"/><circle cx="32" cy="8" r="3" fill="#70ecd1"/></svg><span>Opti<b>EVE</b></span></div>
+<span class="tag">Hosted setup</span>
+</header>
+<h1>Connect OptiEVE to your ChatGPT</h1>
+<p>Keep this guide open alongside ChatGPT. It works offline and never asks for a password or key.</p>
+<noscript><p>Open START-HERE.md for the same instructions without JavaScript.</p></noscript>
+<nav aria-label="Setup steps">
+<button data-step="1" aria-current="step"><span>01</span> Create Site</button>
+<button data-step="2"><span>02</span> Check URLs</button>
+<button data-step="3"><span>03</span> Connect EVE</button>
+<button data-step="4"><span>04</span> Test plugin</button>
+</nav>
+<article>
+<section id="step1" aria-labelledby="title1">
+<div class="layout"><div>
+<div class="count">Step 1 of 4</div><h2 tabindex="-1" id="title1">Create your private Site</h2>
+<ol>
+<li>Open <a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">ChatGPT</a> in the account that will own OptiEVE. Start a new chat with <strong>@Sites</strong>.</li>
+<li>Attach the unopened <strong>OptiEVE-Source.zip</strong> beside this guide. Keep the Hosted ZIP and any personal files out of the chat.</li>
+<li>Paste the request below. Review the preview and the audience. Approve publishing only to your private Site. Keep the plugin card for step 4.</li>
+</ol>
+<div class="row"><label for="prompt">Setup request</label><button data-copy="prompt">Copy request</button></div>
+<textarea id="prompt" readonly rows="6" spellcheck="false">@Sites Create a NEW private OptiEVE Site for my account from the attached OptiEVE-Source.zip. Use the existing Vinext project at its root, including .openai/hosting.json and the lockfile. Do not reuse or update another Site. If the files, Sites or plugin permissions are unavailable, stop and tell me what is missing.
+
+Keep access private with the Sites sign-in gateway. Retain the mcp capability and /mcp. Provision a new D1 database bound as DB and apply the migrations in drizzle/ in order. Set EVE_SITE_ORIGIN to the new Site’s exact HTTPS origin. Generate 32 cryptographically random bytes in the deployment environment, encode as standard base64 and save once as the runtime secret EVE_TOKEN_KEY. Never show the value or put it in code, logs, files or chat. If a secure step is unavailable, stop and explain it. Preserve the same Site, database and key if we resume.
+
+Build with the supplied scripts. Use synthetic data for preview. Before publishing, show me the private audience, the Site address and the tool permissions for approval. Publish privately only after I approve. Verify sign-in protection, the dashboard and the Site’s plugin. Show its install card, my Site URL and the exact /eve/callback URL. I will register my own EVE application and authorize my characters myself.</textarea>
+</div><aside>
+<h3>Before you begin</h3>
+<p>You need access to <a href="https://help.openai.com/en/articles/20001339-creating-and-using-chatgpt-sites" target="_blank" rel="noopener noreferrer">ChatGPT Sites</a>, permission to create a plugin and an EVE account. Workspace admins may control access.</p>
+<h3>Already have a Site?</h3>
+<p>For an update, use your existing Site, database and encryption key. Skip this creation request. For a first connection on a running Site, go straight to step 2.</p>
+<details><summary>Can’t attach a ZIP?</summary><p>Extract only the Source ZIP into a new folder. Open it in Codex with Sites access and refer to the open folder instead of the attachment in the request. Stop if your account lacks Sites or plugin access.</p></details>
+</aside></div>
+</section>
+<section id="step2" aria-labelledby="title2" hidden>
+<div class="layout"><div>
+<div class="count">Step 2 of 4</div><h2 tabindex="-1" id="title2">Check your Site address</h2>
+<p>Copy the default address from your own published Site. Use only its HTTPS address, ending in <strong>.chatgpt.site</strong>. Leave out any page path, query and sign-in code.</p>
+<div class="row"><label for="origin">Site address</label></div>
+<input type="url" autocomplete="off" spellcheck="false" id="origin" placeholder="https://example.chatgpt.site" aria-describedby="hint">
+<p class="feedback" id="hint" role="status"></p>
+<div class="row"><label for="site">Application website</label><button data-copy="site" disabled>Copy website</button></div>
+<input id="site" readonly>
+<div class="row"><label for="callback">Callback URL</label><button data-copy="callback" disabled>Copy callback</button></div>
+<input id="callback" readonly>
+</div><aside>
+<h3>Compare before signing in</h3>
+<p>Open your private dashboard from Sites. In <strong>Setup → Connections</strong>, compare its callback to the one shown here. They must match exactly.</p>
+<p>The helper checks the format locally. It cannot verify ownership, deployment or permissions.</p>
+<details><summary>Different address or custom domain?</summary><p>Use the address and callback shown inside your own dashboard. If they disagree with your intended origin, correct EVE_SITE_ORIGIN on the same Site before continuing. Never replace the database key to fix a URL.</p></details>
+</aside></div>
+</section>
+<section id="step3" aria-labelledby="title3" hidden>
+<div class="layout"><div>
+<div class="count">Step 3 of 4</div><h2 tabindex="-1" id="title3">Authorize one character</h2>
+<ol>
+<li>In your Site, open <strong>Setup → Connections</strong>. Choose <strong>Character only</strong> to start. Expand <strong>Application details &amp; read scopes</strong> and review the list.</li>
+<li>Open <a href="https://developers.eveonline.com/applications" target="_blank" rel="noopener noreferrer">EVE Developer Applications</a> and register an application for OptiEVE. Choose <strong>Authentication &amp; API Access</strong> if prompted. Supply your website and exact callback from step 2. Add the listed read scopes.</li>
+<li>Copy only the public <strong>Client ID</strong> into the Site’s Connections screen. Select <strong>Continue to EVE sign-in</strong>. Review the permissions and choose your character on EVE’s website.</li>
+<li>Back in OptiEVE, open <strong>Character → Overview</strong> and choose <strong>Load overview</strong>. Confirm it shows your character.</li>
+</ol>
+</div><aside>
+<h3>Review what you share</h3>
+<p>Character access can include private mail, location and finances. Corporation data needs extra permissions and roles. OptiEVE cannot place orders or change the game.</p>
+<h3>Keep secrets private</h3><p>Never paste a client secret, sign-in link, password, key or token into chat or this guide.</p>
+<details><summary>Missing permissions?</summary><p>Check that the EVE registration allows the scopes you need. Use <strong>Add a character or change access</strong> and select every permission to retain. Reconnect keeps existing permissions.</p></details>
+</aside></div>
+</section>
+<section id="step4" aria-labelledby="title4" hidden>
+<div class="layout"><div>
+<div class="count">Step 4 of 4</div><h2 tabindex="-1" id="title4">Try a private conversation</h2>
+<ol>
+<li>In the same ChatGPT account and workspace, review the plugin card created when you published your Site. Choose <strong>Install</strong> or <strong>Connect</strong> if offered.</li>
+<li>Start a new private chat, select your OptiEVE plugin and send this question.</li>
+</ol>
+<div class="row"><label for="question">Connection check</label><button data-copy="question">Copy question</button></div>
+<textarea id="question" readonly rows="4" spellcheck="false">Use my OptiEVE plugin to run connection_status. Tell me which characters are connected and what access they granted. Do not change any settings or save wallet history.</textarea>
+<p>Look for the character you just connected and the permissions you approved. Once they match, try “What’s in my training queue?”</p>
+</div><aside>
+<h3>Plugin missing?</h3>
+<p>Check <strong>Plugins → Personal → Created by you</strong>. In the original setup chat, ask for the existing Site’s plugin card. Confirm that the Site was published privately with MCP enabled.</p>
+<details><summary>No characters listed?</summary><p>Compare the Site and account with step 3. A connection in the Windows app or a different Site stays separate. If the dashboard also shows no character, finish EVE sign-in there.</p></details>
+<details><summary>Control your data</summary><p>Chat results can remain in your chat history. Saving wallet entries in OptiEVE is optional. Its history tools can save or clear those records. Disconnect affects only the current instance. Revoke the grant separately at EVE.</p></details>
+</aside></div>
+</section>
+<div class="controls">
+<button id="back" disabled>Back</button>
+<span id="feedback" role="status" aria-live="polite"></span>
+<button id="next" class="primary">Next</button>
+</div>
+</article>
+<footer><span>OptiEVE · Setup stays in this tab</span><a href="https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites" target="_blank" rel="noopener noreferrer">ChatGPT plugin help</a></footer>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const steps = [...document.querySelectorAll('[data-step]')];
+const copies = [...document.querySelectorAll('[data-copy]')];
+let current = 1;
+let revision = 0;
+function resetNotice() {
+  revision++;
+  byId('feedback').textContent = '';
+}
+function show(step) {
+  resetNotice();
+  current = step;
+  for (const button of steps) {
+    const n = Number(button.dataset.step);
+    byId('step' + n).hidden = n !== step;
+    if (n === step) button.setAttribute('aria-current', 'step');
+    else button.removeAttribute('aria-current');
+  }
+  byId('back').disabled = step === 1;
+  byId('next').textContent = step === steps.length ? 'Start over' : 'Next';
+  byId('title' + step).focus();
+}
+function parseOrigin(raw) {
+  const value = raw.trim();
+  if (!/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+chatgpt\.site\/?$/i.test(value)) return '';
+  try {
+    const url = new URL(value);
+    return url.hostname.length <= 253 ? url.origin : '';
+  } catch {
+    return '';
+  }
+}
+function update() {
+  resetNotice();
+  const raw = byId('origin').value;
+  const site = parseOrigin(raw);
+  byId('site').value = site;
+  byId('callback').value = site ? site + '/eve/callback' : '';
+  for (const button of copies) button.disabled = !byId(button.dataset.copy).value;
+  byId('origin').setAttribute('aria-invalid', String(Boolean(raw && !site)));
+  byId('hint').classList.toggle('bad', Boolean(raw && !site));
+  byId('hint').textContent = site ? 'Format accepted. Compare both values with your dashboard.' :
+    raw ? 'Use only https:// and your full chatgpt.site hostname.' : '';
+}
+async function copy(id) {
+  resetNotice();
+  const field = byId(id);
+  const text = field.value;
+  const at = revision;
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (at === revision) byId('feedback').textContent = 'Copied.';
+  } catch {
+    if (at !== revision) return;
+    field.focus();
+    field.select();
+    byId('feedback').textContent = 'Text selected. Press Ctrl+C, use ⌘C or choose Copy.';
+  }
+}
+for (const b of steps) b.addEventListener('click', () => show(Number(b.dataset.step)));
+for (const b of copies) b.addEventListener('click', () => copy(b.dataset.copy));
+byId('back').addEventListener('click', () => show(Math.max(1, current - 1)));
+byId('next').addEventListener('click', () => {
+  if (current === steps.length) {
+    byId('origin').value = '';
+    update();
+    show(1);
+  } else show(current + 1);
+});
+byId('origin').addEventListener('input', update);
+window.addEventListener('pageshow', update);
+update();
+</script>
+</body>
+</html>

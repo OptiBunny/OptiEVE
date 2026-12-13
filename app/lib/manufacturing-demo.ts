@@ -26,7 +26,12 @@ function assess(context: ManufacturingContext, job: ManufacturingJob, scenario: 
   const resources = shared ?? pool(scenario);
   const knownOwner = context.characterId === demoContext.characterId;
   const knownWallet = knownOwner && (context.resourceEntity === 'character' || context.walletDivision === 1);
-  const knownStock = knownOwner && (context.resourceEntity === 'character' || context.hangarDivisions?.includes(1)) && context.stockLocationIds?.includes(60000001);
+  // The fixture only describes this one location and corporation hangar.
+  // A known subset cannot prove the stock total across a larger selection.
+  const knownStock = knownOwner &&
+    context.stockLocationIds?.length === 1 && context.stockLocationIds[0] === 60000001 &&
+    (context.resourceEntity === 'character' ||
+      (context.hangarDivisions?.length === 1 && context.hangarDivisions[0] === 1));
   const knownMarket = context.marketRegionId === 10000001 && context.marketStationId === 60000001;
   const complete = scenario !== 'missing' && knownMarket && context.otherOwnedOrdersReviewed;
   const plan = structuredClone(job.plan), copyAvailable = job.blueprintItemId === 70000002 ? resources.copies.get(70000002) ?? 0 : null;

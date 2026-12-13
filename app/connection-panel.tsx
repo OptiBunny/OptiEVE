@@ -42,10 +42,16 @@ function SetupCopyControls({status, origin, scopes, statusLoading}: {status: Con
  </>;
 }
 
-export default function ConnectionPanel(){
+type DesktopSignIn = { start: (url:string)=>Promise<void>; cancel: ()=>Promise<void> };
+export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
+ const [waiting,setWaiting]=useState(false);
+ const cancelSignInButton=useRef<HTMLButtonElement|null>(null);
+ const startSignInButton=useRef<HTMLButtonElement|null>(null);
+ const restoreSignIn=useRef(false);
  const [origin,setOrigin]=useState('');
  const [status,setStatus]=useState<ConnectionStatus|null>(null),[clientId,setClientId]=useState(''),[corporation,setCorporation]=useState(false),[busy,setBusy]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('');
  const [statusLoading,setStatusLoading]=useState(true),[statusError,setStatusError]=useState(''),[signedOut,setSignedOut]=useState(false);
+ const disconnectScope=desktop?'this desktop profile':'this hosted instance';
  const [disconnectId,setDisconnectId]=useState<number|null>(null);
  const [tab,setTab]=useState<WorkspaceDestination>('overview');
  const [handoff,setHandoff]=useState<OverviewHandoff|null>(null);
@@ -55,6 +61,23 @@ export default function ConnectionPanel(){
  const navigationReady=!!status?.configured&&!statusLoading&&!statusError&&!signedOut&&!busy;
  useLayoutEffect(()=>{navigationState.current={status,ready:navigationReady,tab};return()=>{navigationState.current.ready=false;};},[status,navigationReady,tab,navigationRevision]);
  const workspaceContent=useRef<HTMLDivElement|null>(null);
+ useLayoutEffect(()=>{
+  if(waiting)cancelSignInButton.current?.focus();
+  else if(restoreSignIn.current){
+   restoreSignIn.current=false;
+   (startSignInButton.current??workspaceContent.current)?.focus();
+  }
+ },[waiting]);
+ async function cancelSignIn(){
+  if(!waiting||!desktop)return;
+  try{
+   await desktop.cancel();
+   restoreSignIn.current=true;
+   setWaiting(false);
+   setBusy(false);
+   setNotice('Sign-in cancelled. You can try again when ready.');
+  }catch{setError('Could not cancel sign-in. If you already authorized, wait for the connection result.');}
+ }
  const focusRevision=useRef<number|null>(null);
  function focusWorkspace(){
   workspaceContent.current?.focus({preventScroll:true});
@@ -93,17 +116,18 @@ export default function ConnectionPanel(){
  useEffect(()=>{
   // Consume browser-only OAuth redirect state once, after server hydration.
   // eslint-disable-next-line react-hooks/set-state-in-effect
-  setOrigin(window.location.origin);
+  setOrigin(desktop?'':window.location.origin);
   void reload();
   const q=new URLSearchParams(location.search);
-  if(q.get('eve')==='connected')setNotice('Character connected. Load an overview or use the OptiEVE plugin in ChatGPT.');
+  if(q.get('eve')==='connected')setNotice(desktop?'Character connected on this PC. Load an overview to get started.':'Character connected. Load an overview or use the OptiEVE plugin in ChatGPT.');
   if(q.get('eve')==='failed')setError(callbackError(q.get('reason')));
   if(q.get('eve')==='cancelled')setError('EVE authorization was cancelled. You can start again below.');
   if(q.size)history.replaceState(null,'','/');
   return invalidateStatusRequests;
- },[reload,invalidateStatusRequests]);
+ },[reload,invalidateStatusRequests,desktop]);
  async function connect() {
   setDisconnectId(null);
+  setNotice('');
   setBusy(true);
   setError('');
   try {
@@ -124,7 +148,11 @@ export default function ConnectionPanel(){
     body = {corporation,corporationFeatures,clientId:selectedId};
    }
    const result = await connectionRequest('connect',body);
-   window.location.assign(signInUrl(result,selectedId,scopes));
+   const url=signInUrl(result,selectedId,scopes);
+   if(desktop){
+    await desktop.start(url);
+    setWaiting(true);
+   }else window.location.assign(url);
   } catch (e) {
    setError((e as Error).message);
    if (e instanceof ConnectionResponseError && (e.status===401 || e.status===409)) void reload();
@@ -149,7 +177,7 @@ export default function ConnectionPanel(){
   setError('');
   try {
    await connectionRequest('disconnect',{characterId:id,confirmEraseHistory:true});
-   setNotice('Character and saved wallet history removed. Pending sign-ins cancelled. You can also revoke the app on EVE’s Authorized Applications page.');
+   setNotice(`Removed the connection and saved wallet history and cancelled your pending sign-ins in ${disconnectScope} only. You can revoke the grant on EVE’s Authorized Applications page.`);
    await reload();
   } catch (e) {
    setError((e as Error).message);
@@ -171,8 +199,20 @@ export default function ConnectionPanel(){
  const validSelection=features.length===0?corporationFeatures.length===0:corporationFeatures.every(id=>features.some(feature=>feature.id===id));
  const scopes=reconnectReview?.scopes??(status&&validSelection?selectedConnectionScopes(status,selection):[]);
  return <main className="shell">
-  <header><div className="brand"><span className="mark">O</span><span>Opti<span className="muted">EVE</span></span></div><span className="badge">PRIVATE · READ ONLY</span></header>
-  <section className="hero"><p className="eyebrow">YOUR OPERATIONS, CONNECTED</p><h1>Your EVE operations,<br/>at a glance.</h1><p className="intro">A private overview of your finances, training and work in progress. Connect your characters and bring the details into the conversation.</p><a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a></section>
+  <header><div className="brand"><span className="mark">O</span><span>Opti<span className="muted">EVE</span></span></div><span className="badge">{desktop?'DESKTOP · READ ONLY':'PRIVATE · READ ONLY'}</span></header>
+  <section className="hero">
+   <p className="eyebrow">{desktop?'SAVED ON THIS PC':'YOUR OPERATIONS, CONNECTED'}</p>
+   <h1>Your EVE operations,<br/>at a glance.</h1>
+   <p className="intro">{desktop?'Explore the demo offline or connect a character to review your finances, training and industry. Portable saves history in its Data folder. Setup uses your Windows profile.':'A private overview of your finances, training and work in progress. Connect your characters and bring the details into the conversation.'}</p>
+   <div className="hero-actions">
+    {status&&!statusLoading&&!status.characters.length&&tab!=='connections'&&<button type="button" className="button primary" onClick={()=>selectTab('connections')}>Connect a character</button>}
+    <a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a>
+   </div>
+  </section>
+  {waiting&&desktop&&<div className="notice">
+   <span role="status" id="browser-step">Finish EVE sign-in in your browser, then return here.</span>{' '}
+   <button ref={cancelSignInButton} type="button" className="small" aria-describedby="browser-step" onClick={()=>void cancelSignIn()}>Cancel sign-in</button>
+  </div>}
   <button type="button" className="workspace-skip" onClick={focusWorkspace}>Skip to workspace content</button>
   <WorkspaceNavigation current={tab} select={selectTab}/>
   <div ref={workspaceContent} className="workspace-content" role="region" aria-label="Workspace content" tabIndex={-1}>
@@ -203,7 +243,7 @@ export default function ConnectionPanel(){
   {tab==='manufacturing'&&status&&!statusLoading&&<ManufacturingPanel key={'manufacturing-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
   {tab!=='connections'&&statusLoading&&<p className="overview-state" role="status">Loading connection status…</p>}
   {tab==='connections'&&<div className="grid"><section className="panel"><div className="section-title"><span className="step">01</span><h2>{status?.configured?'EVE application ready':'Register your EVE application'}</h2></div>
-   <p>This one-time setup gives your private connector permission to use EVE’s official sign-in.</p>
+   <p>{desktop?'Register the desktop callback separately. Sign-in opens in your browser. Return here to check the result.':'This one-time setup gives your private connector permission to use EVE’s official sign-in.'}</p>
    {!status?.configured&&<><a className="button secondary" href="https://developers.eveonline.com/applications" target="_blank" rel="noreferrer">Open EVE Developer Applications ↗</a><ol><li>Create an application named <strong>OptiEVE</strong>.</li><li>Select <strong>Authentication &amp; API Access</strong> if a connection type is requested.</li><li>Use the callback URL below and add the read scopes shown.</li><li>Create the application, then copy its <strong>Client ID</strong> here.</li></ol></>}
    <SetupCopyControls status={status} origin={origin} scopes={scopes} statusLoading={statusLoading}/>
    <label htmlFor="clientId">Client ID</label><input id="clientId" value={clientId} onChange={e=>setClientId(e.target.value)} placeholder="Paste the public Client ID" autoComplete="off" spellCheck={false} disabled={busy||statusLoading||!status||!!status?.characters.length}/>
@@ -224,10 +264,10 @@ export default function ConnectionPanel(){
      {!features.length&&<p className="fine">Optional corporation permissions are unavailable until the connection service is updated.</p>}</fieldset>}
    </details>
    {!validSelection&&!reconnectReview&&<p className="alert" role="alert">Available permissions changed. Choose an access preset again.</p>}
-   <button className="button primary" onClick={connect} disabled={busy||statusLoading||!clientId.trim()||!status||!scopes.length||(!reconnectReview&&!validSelection)}>{busy?'Working…':'Continue to EVE sign-in →'}</button><p className="fine">Data is fetched when requested. Optional private wallet history is off by default and requires explicit enablement and manual capture. This connection cannot place orders, change prices, move assets or spend ISK. EVE caches data, so updates may take time to appear.</p><a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a></section>
+   <button ref={startSignInButton} className="button primary" onClick={connect} disabled={busy||statusLoading||!clientId.trim()||!status||!scopes.length||(!reconnectReview&&!validSelection)}>{busy?'Working…':'Continue to EVE sign-in →'}</button><p className="fine">Data is fetched when requested. Optional private wallet history is off by default and requires explicit enablement and manual capture. This connection cannot place orders, change prices, move assets or spend ISK. EVE caches data, so updates may take time to appear.</p><a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a></section>
    <section className="panel connected"><div className="section-title"><span className="step">03</span><h2>Connected characters</h2></div>{!status?<p>{statusLoading?'Loading connection status…':'Connection status is unavailable.'}</p>:status.characters.length===0?<p className="empty">No EVE characters connected yet.</p>:status.characters.map(c=><div className="character" key={c.characterId}><div><strong>{c.name}</strong><small>Character {c.characterId} · Corporation {c.corporationId}</small>{status.scopes.character.some(scope=>!c.scopes.includes(scope))&&<small>New read features available. Choose an access preset to add them; Reconnect keeps existing permissions.</small>}</div>
     {disconnectId===c.characterId?<div>
-     <p className="alert" role="alert" id="disconnect-warning">Disconnect {c.name} (character {c.characterId})? This will permanently erase this character’s saved wallet history from OptiEVE and cancel all your pending sign-ins. It will leave your EVE account unchanged.</p>
+     <p className="alert" role="alert" id="disconnect-warning">Disconnect {c.name} (character {c.characterId})? This will permanently erase this character’s saved wallet history and cancel all your pending sign-ins in {disconnectScope} only. Other copies and your EVE grant will stay unchanged.</p>
      <div className="character-actions">
       <button className="small" autoFocus aria-describedby="disconnect-warning" disabled={busy||statusLoading} onKeyDown={disconnectKey} onClick={cancelDisconnect}>Cancel</button>
       <button className="small" aria-describedby="disconnect-warning" disabled={busy||statusLoading} onKeyDown={disconnectKey} onClick={()=>void disconnect(c.characterId)}>Disconnect and erase history</button>
@@ -243,8 +283,8 @@ export default function ConnectionPanel(){
       }}
       onClick={()=>{setDisconnectId(c.characterId);setError('');setNotice('');}}>Disconnect</button>
     </div>}
-   </div>)}<p>In ChatGPT, select <strong>OptiEVE</strong> from your personal plugins. Then ask: “Summarize my market orders and inventory.”</p><a className="text-link" href="https://chatgpt.com/plugins" target="_blank" rel="noreferrer">Open ChatGPT Plugins ↗</a></section></div></div>}
+   </div>)}{desktop?<p>ChatGPT uses a separate hosted connection. It cannot access this desktop profile.</p>:<><p>In ChatGPT, select <strong>OptiEVE</strong> from your personal plugins. Then ask: “Summarize my market orders and inventory.”</p><a className="text-link" href="https://chatgpt.com/plugins" target="_blank" rel="noreferrer">Open ChatGPT Plugins ↗</a></>}</section></div></div>}
   </div>
-  <footer>Check source and report timestamps when reading freshness and schedules. Connected through CCP’s ESI API · Access credentials stay encrypted on the server · <a href="https://developers.eveonline.com/authorized-apps" target="_blank" rel="noreferrer">Manage EVE authorization ↗</a></footer>
+  <footer>Check source and report timestamps when reading freshness and schedules. Connected through CCP’s ESI API · {desktop?'Windows protects the token key. Character details and history use local storage.':'Access credentials stay encrypted on the server'} · <a href="https://developers.eveonline.com/authorized-apps" target="_blank" rel="noreferrer">Manage EVE authorization ↗</a></footer>
   </main>;
 }

@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { extractionSchedule, overviewDate } from './overview-summary';
 import {buildCharacterRequest,characterReadScopes,characterDatasetInfo,CharacterArgumentError,type CharacterReadArgs} from './character-data';
 import {buildCorporationRequest,selectedCorporationScopes,corporationReadFeatures,corporationDatasetInfo,CorporationArgumentError,type CorporationReadArgs} from './corporation-data';
 export { corporationReadFeatures } from './corporation-data';
@@ -16,7 +17,6 @@ type SigningKey=JsonWebKey&{kid?:string};
 function isRecord(value:unknown):value is Record<string,unknown>{return value!==null&&typeof value==='object'&&!Array.isArray(value);}
 function field(value:unknown,name:string):unknown{return isRecord(value)?value[name]:undefined;}
 function positiveId(value:unknown):value is number{return typeof value==='number'&&Number.isSafeInteger(value)&&value>0;}
-function apiTimestamp(value:unknown):value is string{return typeof value==='string'&&value.length<=64&&!/\s/.test(value)&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)&&Number.isFinite(Date.parse(value));}
 function nonnegativeInteger(value:unknown):value is number{return typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;}
 function nonnegativeAmount(value:unknown):value is number{return typeof value==='number'&&Number.isFinite(value)&&value>=0;}
 // Both freelance list endpoints use the same bounded row shape, without participants.
@@ -26,7 +26,7 @@ function validateFreelanceJobs(data:unknown){
  const seen=new Set<string>();
  for(const row of rows){
   if(!isRecord(row)||typeof row.id!=='string'||row.id.length!==36||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id)||seen.has(row.id.toLowerCase())||
-   typeof row.name!=='string'||row.name.length>16384||typeof row.state!=='string'||!row.state.trim()||row.state.length>128||!apiTimestamp(row.last_modified)||
+   typeof row.name!=='string'||row.name.length>16384||typeof row.state!=='string'||!row.state.trim()||row.state.length>128||!overviewDate(row.last_modified)||
    !isRecord(row.progress)||!nonnegativeInteger(row.progress.current)||!nonnegativeInteger(row.progress.desired)||
    (row.reward!==undefined&&(!isRecord(row.reward)||!nonnegativeAmount(row.reward.initial)||!nonnegativeAmount(row.reward.remaining))))throw new EveError('EVE returned an unexpected freelance job list.',502);
   seen.add(row.id.toLowerCase());
@@ -39,7 +39,12 @@ async function connectionStage<T>(reason:ConnectionFailureReason,work:()=>Promis
 function runtime(){return env as unknown as Runtime;}
 function db(){const value=runtime().DB;if(!value)throw new EveError("Connection storage is unavailable. Please try again later.",503);return value;}
 function origin(){const value=runtime().EVE_SITE_ORIGIN;if(!value||!value.startsWith("https://"))throw new EveError("Connection configuration is incomplete.",503);return new URL(value).origin;}
-export function callbackUrl(){return `${origin()}/eve/callback`;}
+// Substituted only when compiling the Windows main process. Hosted callbacks
+// continue to use the configured HTTPS origin, never a request parameter.
+declare const __OPTIEVE_DESKTOP__: {callbackUrl:string;website:string};
+const desktop = typeof __OPTIEVE_DESKTOP__==='object'?__OPTIEVE_DESKTOP__:undefined;
+function applicationWebsite(){return desktop?.website??origin();}
+export function callbackUrl(){return desktop?.callbackUrl??`${origin()}/eve/callback`;}
 export function requireUser(request:Request){const user=request.headers.get("oai-authenticated-user-id");if(!user)throw new EveError("Sign in to this private connector first.",401);return user;}
 export function checkOrigin(request:Request){if(request.headers.get("origin")!==origin())throw new EveError("Please submit this action from the connection page.",403);}
 function b64(bytes:Uint8Array){return btoa(String.fromCharCode(...bytes));}
@@ -51,7 +56,7 @@ async function digest(value:string){return url64(new Uint8Array(await crypto.sub
 async function key(){try{const raw=unb64(runtime().EVE_TOKEN_KEY||"");if(raw.length!==32)throw new Error();return await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);}catch{throw new EveError("Secure token storage is not configured.",503);}}
 async function encrypt(value:unknown,binding:string){const iv=crypto.getRandomValues(new Uint8Array(12));const result=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:new TextEncoder().encode(binding)},await key(),new TextEncoder().encode(JSON.stringify(value)));return `${b64(iv)}.${b64(new Uint8Array(result))}`;}
 async function decrypt<T>(value:string,binding:string):Promise<T>{const storageKey=await key();try{const [iv,data]=value.split(".");const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:unb64(iv),additionalData:new TextEncoder().encode(binding)},storageKey,unb64(data));return JSON.parse(new TextDecoder().decode(plain));}catch{throw new EveError("Saved authorization could not be read. Reconnect this character.",401);}}
-function headers(){return {"User-Agent":`OptiEVE/1.0 (${origin()})`,"Accept":"application/json","X-Compatibility-Date":"2026-10-31"};}
+function headers(){return {"User-Agent":`OptiEVE/1.0 (${applicationWebsite()})`,"Accept":"application/json","X-Compatibility-Date":"2026-10-31"};}
 // These are operational response limits, not provider completeness guarantees.
 const ESI_RESPONSE_BYTES=8*1024*1024,AUTH_RESPONSE_BYTES=256*1024,METADATA_RESPONSE_BYTES=1024*1024;
 const responseSignals=new WeakMap<Response,AbortSignal>();
@@ -172,7 +177,7 @@ function characterProfile(value:unknown,reason?:ConnectionFailureReason){
 }
 async function publicCharacter(id:number,signal?:AbortSignal){return jsonResponse(await fetchTimed(`${ESI}/characters/${id}`,{headers:headers(),signal}),METADATA_RESPONSE_BYTES,signal);}
 export async function listConnections(user:string){const rows=await db().prepare("SELECT character_id,name,corporation_id,scopes FROM eve_connections WHERE user_id=? ORDER BY name").bind(user).all<Connection>();return rows.results.map(r=>({characterId:r.character_id,name:r.name,corporationId:r.corporation_id,scopes:JSON.parse(r.scopes)}));}
-export async function getStatus(user:string){const setting=await db().prepare("SELECT client_id FROM eve_settings WHERE user_id=?").bind(user).first<{client_id:string}>();return {configured:!!setting,clientId:setting?.client_id||null,setupUrl:origin(),callbackUrl:callbackUrl(),characters:await listConnections(user),scopes,characterDatasets:characterDatasetInfo,corporationFeatures:corporationReadFeatures,corporationDatasets:corporationDatasetInfo};}
+export async function getStatus(user:string){const setting=await db().prepare("SELECT client_id FROM eve_settings WHERE user_id=?").bind(user).first<{client_id:string}>();return {configured:!!setting,clientId:setting?.client_id||null,setupUrl:applicationWebsite(),callbackUrl:callbackUrl(),characters:await listConnections(user),scopes,characterDatasets:characterDatasetInfo,corporationFeatures:corporationReadFeatures,corporationDatasets:corporationDatasetInfo};}
 export async function saveConfig(user:string,clientId:unknown) {
  if (typeof clientId !== 'string' || !/^\b[a-zA-Z0-9_-]{16,128}\b$/.test(clientId)) throw new EveError("Enter the Client ID from your EVE developer application.");
  // Enforce the same rule as the editor. A switch cancels older and already
@@ -378,7 +383,7 @@ export async function readCorporationData(user:string,args:CorporationReadArgs,s
  const data=await jsonResponse(response,undefined,signal),paginated=dataset.pagination==='page',cursorPaginated=dataset.pagination==='cursor';
  if(dataset.resultType==='array'?!Array.isArray(data):!isRecord(data))throw new EveError('EVE returned an unexpected corporation dataset.',502);
  validateAssetLookup(args.dataset,request.body,data);
- if(args.dataset==='mining_extractions'&&(!Array.isArray(data)||data.some(row=>!isRecord(row)||!positiveId(row.structure_id)||!positiveId(row.moon_id)||!['extraction_start_time','chunk_arrival_time','natural_decay_time'].every(key=>apiTimestamp(row[key])))))throw new EveError('EVE returned an unexpected extraction schedule.',502);
+ if(args.dataset==='mining_extractions'&&(!Array.isArray(data)||data.some(row=>!isRecord(row)||!positiveId(row.structure_id)||!positiveId(row.moon_id)||!extractionSchedule(row.extraction_start_time,row.chunk_arrival_time,row.natural_decay_time))))throw new EveError('EVE returned an unexpected extraction schedule.',502);
  if(args.dataset==='freelance_jobs')validateFreelanceJobs(data);
  if(args.dataset==='projects'&&!Array.isArray(field(data,'projects')))throw new EveError('EVE returned an unexpected corporation dataset.',502);
  if(args.dataset==='project'&&(!isRecord(data)||

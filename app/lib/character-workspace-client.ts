@@ -1,4 +1,5 @@
 import { ConnectionResponseError, readWorkspacePayload } from './connection-client';
+import { overviewDate } from './overview-summary';
 import type { CharacterWorkspace, CharacterWorkspaceRequest } from './character-workspace-types';
 
 const industryViews = ['blueprints', 'research', 'planets', 'mining'];
@@ -12,7 +13,7 @@ const record = (value: unknown): value is Record<string, unknown> => value !== n
 const keys = (value: Record<string, unknown>, allowed: string[]) => Object.keys(value).every(key => allowed.includes(key));
 const text = (value: unknown): value is string => typeof value === 'string' && value.length <= 2048;
 const integer = (value: unknown, minimum = 0, maximum = Number.MAX_SAFE_INTEGER): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum;
-const date = (value: unknown): value is string => typeof value === 'string' && value.length <= 64 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
+const date = (value: unknown): value is string => overviewDate(value) !== null;
 const metadataDate = (value: unknown): value is string => typeof value === 'string' && value.length === 24 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const nullableDate = (value: unknown) => value === null || metadataDate(value);
 const ledgerDate = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;

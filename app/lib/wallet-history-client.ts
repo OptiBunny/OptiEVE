@@ -142,6 +142,10 @@ export async function fetchWalletHistory(input: WalletHistoryArgs, signal?: Abor
   const timer = setTimeout(abort, 90000); let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
     const response = await abortable(() => fetch('/api/eve/wallet-history', { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args), signal: controller.signal }), controller.signal);
+    if (response.status === 409 && response.headers.get('x-optieve-wallet-history') === 'reconnect' &&
+        typeof location !== 'undefined' && location.protocol === 'optieve:' && location.host === 'app') {
+      throw new ConnectionResponseError('Reconnect this character under Connections before capturing wallet history again.', 409);
+    }
     if (response.status === 409 && response.headers.get('x-optieve-wallet-history') === 'full') {
       throw new ConnectionResponseError('Private history storage is full. Shorten retention or clear history before capturing again. No new events were saved.', 409);
     }
