@@ -1,5 +1,6 @@
 'use client';
 import { useId, useState } from 'react';
+import useTablePagination from './use-table-pagination';
 import type { CharacterSkillsAnalytics } from './lib/character-analytics-types';
 
 const groupKey = (id: number | null) => id === null ? 'unmapped' : String(id);
@@ -18,7 +19,8 @@ export default function SkillExplorer({ skills }: { skills: CharacterSkillsAnaly
     && (trained === 'all' || row.trainedLevel === Number(trained)) && (active === 'all' || row.activeLevel === Number(active))
     && (relation === 'all' || relation === 'reduced' && row.activeLevel < row.trainedLevel || relation === 'equal' && row.activeLevel === row.trainedLevel || relation === 'boosted' && row.activeLevel > row.trainedLevel)
     && `${row.name} ${row.groupName} ${row.typeId}`.toLowerCase().includes(needle));
-  const shown = matching.slice(offset, offset + 100), levelMaximum = Math.max(1, ...skills.levelDistribution.flatMap(row => [row.trainedCount, row.activeCount]));
+  const { table, shown, previous, next } = useTablePagination(matching, offset, setOffset);
+  const levelMaximum = Math.max(1, ...skills.levelDistribution.flatMap(row => [row.trainedCount, row.activeCount]));
   function reset() { setQuery(''); setGroup('all'); setTrained('all'); setActive('all'); setRelation('all'); setOffset(0); }
   function drill(kind: 'group' | 'trained' | 'active', value: string) { reset(); if (kind === 'group') setGroup(value); else if (kind === 'trained') setTrained(value); else setActive(value); }
   return <article className="overview-card analytics-section" aria-label="Reported skill explorer"><h3>Explore reported skills</h3>
@@ -30,9 +32,9 @@ export default function SkillExplorer({ skills }: { skills: CharacterSkillsAnaly
       <div><label htmlFor={id + '-group'}>Exact skill group</label><select id={id + '-group'} value={group} onChange={event => { setGroup(event.target.value); setOffset(0); }}><option value="all">All returned groups</option>{groups.map(row => <option key={groupKey(row.groupId)} value={groupKey(row.groupId)}>{groupLabel(row.name, row.groupId)} ({row.skillCount} skills)</option>)}</select></div>
       {(['trained', 'active'] as const).map(kind => <div key={kind}><label htmlFor={id + '-' + kind}>{kind === 'trained' ? 'Trained level' : 'Active level'}</label><select id={id + '-' + kind} value={kind === 'trained' ? trained : active} onChange={event => { (kind === 'trained' ? setTrained : setActive)(event.target.value); setOffset(0); }}><option value="all">All levels</option>{[0, 1, 2, 3, 4, 5].map(level => <option key={level} value={level}>Level {level}</option>)}</select></div>)}
       <div><label htmlFor={id + '-relation'}>Active versus trained</label><select id={id + '-relation'} value={relation} onChange={event => { setRelation(event.target.value); setOffset(0); }}><option value="all">All reported levels</option><option value="reduced">Active lower than trained</option><option value="equal">Active equals trained</option><option value="boosted">Active higher than trained</option></select></div><button className="small" onClick={reset}>Reset skill filters</button></div>
-    <p role="status">{matching.length.toLocaleString()} matching skills of {skills.skillCount.toLocaleString()} returned. Showing {matching.length ? offset + 1 : 0}–{offset + shown.length}. Filters affect this table only.</p>
-    <div className="workspace-table-scroll" tabIndex={0} role="region" aria-label="Filtered reported skills"><table className="workspace-table"><caption>Reported skills {matching.length ? offset + 1 : 0}–{offset + shown.length} of {matching.length} matches</caption><thead><tr><th scope="col">Skill</th><th scope="col">Group</th><th scope="col">Trained</th><th scope="col">Active</th><th scope="col">Reported SP</th></tr></thead><tbody>{shown.map(row => <tr key={row.typeId}><th scope="row">{row.name}<br/><small>Type {row.typeId}</small></th><td>{groupLabel(row.groupName, row.groupId)}</td><td>{row.trainedLevel}</td><td>{row.activeLevel}</td><td>{row.skillpoints.toLocaleString()}</td></tr>)}</tbody></table></div>
+    <p id={id + '-range'} role="status">{matching.length.toLocaleString()} matching skills of {skills.skillCount.toLocaleString()} returned. Showing {matching.length ? offset + 1 : 0}–{offset + shown.length}. Filters affect this table only.</p>
+    <div ref={table} className="workspace-table-scroll" tabIndex={0} role="region" aria-label="Filtered reported skills" aria-describedby={id + '-range'}><table className="workspace-table"><caption>Reported skills {matching.length ? offset + 1 : 0}–{offset + shown.length} of {matching.length} matches</caption><thead><tr><th scope="col">Skill</th><th scope="col">Group</th><th scope="col">Trained</th><th scope="col">Active</th><th scope="col">Reported SP</th></tr></thead><tbody>{shown.map(row => <tr key={row.typeId}><th scope="row">{row.name}<br/><small>Type {row.typeId}</small></th><td>{groupLabel(row.groupName, row.groupId)}</td><td>{row.trainedLevel}</td><td>{row.activeLevel}</td><td>{row.skillpoints.toLocaleString()}</td></tr>)}</tbody></table></div>
     {!matching.length && <p>No returned skills match these filters. This does not describe skills omitted from the response.</p>}
-    <div className="analytics-pagination"><button className="small" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 100))}>Previous 100 skills</button><button className="small" disabled={offset + 100 >= matching.length} onClick={() => setOffset(offset + 100)}>Next 100 skills</button></div>
+    <div className="analytics-pagination"><button className="small" {...previous}>Previous 100 skills</button><button className="small" {...next}>Next 100 skills</button></div>
   </article>;
 }

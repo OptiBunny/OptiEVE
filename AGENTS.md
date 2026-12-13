@@ -19,6 +19,11 @@ EVE account.
 
 ## Trace a change
 
+- For desktop changes, follow the [Windows build steps](README.md#build-the-windows-package).
+  Check the same demo and workspace navigation in a fresh test profile.
+  Keep the database and token key in the main process. Do not expose a
+  general browser, file, command or network bridge to the dashboard.
+
 - Start with `app/page.tsx` for the dashboard or `app/demo/page.tsx` for the
   sample planner. Follow the feature into `app/lib/` and check its callers in
   `app/api/eve/` and `app/mcp/route.ts`. Preserve the same units, time ranges

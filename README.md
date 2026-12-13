@@ -1,8 +1,66 @@
 # OptiEVE
 
-OptiEVE is a private, read-only dashboard and MCP connector for EVE Online character and corporation data.
+OptiEVE is a read-only dashboard for EVE Online character and corporation data. The Windows preview and hosted app share the same workspaces, charts, calculations and access checks. The hosted app also provides MCP tools for ChatGPT.
 
-[**Preview locally**](#build-and-run) · [**Connect a character**](#connect-a-character) · [**Set up a private deployment**](#set-up-a-separate-deployment) · [**Tool reference**](docs/tool-reference.md)
+[**Windows desktop**](#windows-desktop-preview) · [**Preview the web app**](#build-and-run) · [**Connect a character**](#connect-a-character) · [**Connect to ChatGPT**](docs/hosted-setup.md) · [**Tool reference**](docs/tool-reference.md)
+
+## Choose a package
+
+| If you want to… | Use this file | What it does |
+|---|---|---|
+| Open OptiEVE from the Windows Start menu | `OptiEVE-Desktop-Setup.exe` | Installs the dashboard for the current Windows user. |
+| Run the same dashboard from an extracted folder | `OptiEVE-Desktop-Portable.zip` | Runs without installation and keeps its profile in `Data` beside the executable. |
+| Connect a private dashboard to your own ChatGPT | `OptiEVE-Hosted.zip` | Extract the ZIP and open **START-HERE.html**. The [text guide](docs/hosted-setup.md) covers the same four steps. |
+| Inspect the code or build your own copy | `OptiEVE-Source.zip` | Includes the desktop and web source, migrations, dependency lock and [build instructions](#build-and-run). |
+
+Hosted includes the exact Source download and its checksum. Use that inner ZIP for setup. The Windows installer contains the same program as Portable. Both use the same dashboard code as Hosted. Only Hosted connects these tools to ChatGPT. Each installation keeps its own data.
+
+These are preview builds. Check the SHA-256 of your download against the checksum from a trusted source. For example, in PowerShell, run `Get-FileHash -Algorithm SHA256 .\OptiEVE-Desktop-Setup.exe` in the download folder. Compare the entire hash with the first value in the matching `.sha256` file. Stop if they differ.
+
+## Windows desktop preview
+
+Portable, Setup and the hosted app keep separate connections and history. Portable starts with a new profile even if you have used Setup or an older ZIP. It leaves the old Windows profile alone.
+
+### Run without installing
+
+1. Extract the **whole Portable ZIP** into a new, private, writable folder on a local drive. Open **OptiEVE.exe** from that folder.
+2. On first launch OptiEVE creates **Data** beside the executable. It holds settings, saved connections, history, the protected key and browser state. Keep it private. Share only the original ZIP.
+3. To move the app, close it and move the entire folder, including **Data**, on the same PC under the same Windows account. Launch from the new location. Windows protects saved sign-ins, so for a different PC or account use a clean extraction and sign in again.
+
+If the folder is read-only or contains an unrelated Data folder, use a fresh extraction. Portable never imports an installed profile. Windows and your external sign-in browser may keep their own records outside the folder.
+
+### Run the Windows package
+
+1. Use a trusted build on x64 Windows. This preview is unsigned. Setup uses the Windows .NET Framework. Neither Windows package needs Node or a local Worker.
+2. With **Setup**, open the installer, choose whether to add a Start menu shortcut, select **Install**, then **Open OptiEVE**. Keep this installer for removal. With **Portable**, extract the **whole ZIP** to a new folder before opening **OptiEVE.exe**. Try **Explore the synthetic manufacturing demo** offline.
+3. For real data, open **Setup → Connections**. Register a separate application at [EVE Developer Applications](https://developers.eveonline.com/applications). Enter the website and read scopes shown under **Application details & read scopes**. Use **`http://127.0.0.1:46731/eve/callback`** exactly as the callback. Keep your hosted registration unchanged.
+4. Paste the public **Client ID**, review the selected access, then choose **Continue to EVE sign-in**. Complete sign-in in your default browser. Return to the app to check the result. If you change your mind, choose **Cancel sign-in** before authorizing. If another program occupies port 46731, close that program if appropriate and try again.
+5. In **Character → Overview**, select the character and choose **Load overview**. Live reads require internet access. Optional wallet history uses manual captures. ChatGPT has no connection to the desktop database.
+
+Use **Ctrl + Plus** or **Ctrl + Minus** to zoom between 50% and 200%. **Ctrl + 0** restores 100%. The top-row **Ctrl + =** shortcut also zooms in.
+
+### Update or remove the app
+
+Close OptiEVE and back up the entire profile before updating. Portable keeps it in `Data` next to `OptiEVE.exe`. Setup and earlier ZIP builds use `%APPDATA%\OptiEVE Desktop`. Removing program files does not revoke EVE permissions. Review [local storage and sign-in](SECURITY.md#windows-desktop) before moving or removing data.
+
+- **Setup** installs to `%LOCALAPPDATA%\Programs\OptiEVE Desktop`. Open the next installer and choose **Update**. Setup checks the existing files, saves the previous build in a sibling folder named `OptiEVE.previous.…` and shows its name. Repeating the same build checks the files without making another copy. To uninstall, run the matching installer and choose **Remove app**, then confirm.
+- **Portable** updates go in a new, empty folder on the same PC and Windows account. If the old copy already has a `Data` folder, copy that entire folder beside the new `OptiEVE.exe` before first launch. Verify the new build before discarding the old one. Each copy keeps its own history. Disconnecting in one leaves the other intact.
+- **Earlier ZIP builds** used the Windows profile. If the old build has no `Data` folder, start fresh and sign in again. Leave the old Windows profile in place. Setup may still use it.
+
+If Setup stops, close any running copy, check free space and verify your download. Setup preserves unfamiliar files and refuses to replace a different folder layout. Use a fresh portable folder if needed. A saved program folder alone cannot restore your data.
+
+### Build the Windows package
+
+Use a clean source directory on Windows x64, Node.js 24.22.3, pnpm 11.25.0 and 64-bit PowerShell 7.4 or newer. Download [Electron 45.6.1 for Windows x64](https://github.com/electron/electron/releases/download/v45.6.1/electron-v45.6.1-win32-x64.zip) into Downloads. The packaging script verifies the pinned SHA-256 before building. Run these commands from the source root, using a new output directory outside it.
+
+```powershell
+pnpm install --frozen-lockfile
+$runtime = Join-Path $HOME 'Downloads\electron-v45.6.1-win32-x64.zip'
+$output = Join-Path $HOME 'Downloads\OptiEVE-preview'
+./desktop/package.ps1 -RuntimeArchive $runtime -OutputDirectory $output -WithSetup
+```
+
+The output includes the portable ZIP, Setup with that exact ZIP embedded, and a checksum file for each. Omitting `-WithSetup` builds the original ZIP-only output named `OptiEVE-windows-x64.zip`. Keep the runtime and application notices with the package. Updates are manual.
 
 ## Build and run
 
@@ -36,6 +94,10 @@ For managed Linux/Sites installations, use `install:ci`. It requires the managed
 
 ## Set up a separate deployment
 
+For a guided setup, [follow the ChatGPT walkthrough](docs/hosted-setup.md). The Hosted download includes an offline helper that formats your callback and provides copyable setup and test requests. You need ChatGPT Sites access, permission to create a plugin and your own EVE application. Your Site stays under your account. No existing OptiEVE account or shared service is required.
+
+### Hosting checklist
+
 Use these steps to create a private hosted installation for real EVE data. If your deployment is already running and configured, go to [Connect a character](#connect-a-character).
 
 1. Associate the checkout with your own new Sites project through the supported Sites workflow. Ensure `.openai/hosting.json` uses the new project's identity, the `mcp` capability and D1 binding `DB`.
@@ -54,6 +116,8 @@ Keep an existing installation’s encryption key unless you intend to rotate it.
 2. Under **Add a character or change access**, use **Character only** for personal data. If you need corporation data, review the additional permissions and check that the developer application has the selected scopes.
 3. Choose **Continue to EVE sign-in** and authorize the character on EVE’s sign-in page. OptiEVE uses the public Client ID and does not collect your EVE password or store a client secret.
 4. Open **Character → Overview**, select your character and choose **Load overview**. The status line shows **Overview as of** followed by the report time. Each card shows its results or explains why a read is unavailable. If a card needs a permission, choose **Review access**. Under **Add a character or change access**, select every read permission you want to keep, including the missing one. Choose **Continue to EVE sign-in** and authorize the same character again. **Reconnect** requests the existing supported permissions.
+
+After the Site owner publishes privately with MCP enabled, review the plugin card in ChatGPT. Install or connect the Site’s own plugin if prompted. Start a fresh private chat in the same workspace. For help, see [Check the ChatGPT connection](docs/hosted-setup.md#4-check-the-chatgpt-connection).
 
 To check the connection in ChatGPT, ask the OptiEVE plugin “Which characters are connected, and what access has each granted?” The `connection_status` tool returns that list.
 
@@ -74,11 +138,11 @@ To check the connection in ChatGPT, ask the OptiEVE plugin “Which characters a
 
 ## Authentication and data handling
 
-Production routes trust the `oai-authenticated-user-id` header supplied by the Sites gateway. **Do not expose the worker as a raw public server or put it behind an untrusted proxy.** The authentication gateway must prevent callers from forging trusted identity headers and enforce the deployment's audience. Local mock sign-in does not provide these guarantees.
+Hosted routes trust the `oai-authenticated-user-id` header supplied by the Sites gateway. **Do not expose the worker as a raw public server or put it behind an untrusted proxy.** The authentication gateway must prevent callers from forging trusted identity headers and enforce the deployment's audience. Local mock sign-in does not provide these guarantees.
 
-Tokens and PKCE verifiers are encrypted on the server. Connection metadata, including character names and IDs, is stored separately. Authorized read results are returned to the calling client; treat account data, chat exports and database backups as private.
+The host or the desktop main process encrypts tokens and PKCE verifiers. Connection metadata, including character names and IDs, is stored separately. Treat account data, chat exports and database backups as private.
 
-Choose **Disconnect** to review the selected character. **Cancel** keeps the connection and saved history. **Disconnect and erase history** removes the character’s stored authorization, permanently deletes their saved wallet history from OptiEVE and cancels your pending sign-ins. An earlier callback cannot restore the removed connection. Reconnecting starts a fresh sign-in and does not restore deleted history. Revoking the application grant at EVE is a separate action. See [SECURITY.md](SECURITY.md) for deployment and disclosure guidance.
+Choose **Disconnect** to review the selected character. **Cancel** keeps the connection and saved history. **Disconnect and erase history** removes the character’s stored authorization, permanently deletes their saved wallet history and cancels all your pending sign-ins in the current desktop profile or hosted instance only. Other copies and backups keep their records. An earlier callback cannot restore the removed connection here. Reconnecting starts a fresh sign-in and does not restore deleted history. Revoking the application grant at EVE is a separate action. See [SECURITY.md](SECURITY.md) for deployment and disclosure guidance.
 
 ## Data limits
 

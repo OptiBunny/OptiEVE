@@ -77,6 +77,9 @@ Thumbs.db
 *.sqlite3-shm
 *.db-wal
 *.db-shm
+*.sqlite-journal
+*.sqlite3-journal
+*.db-journal
 
 # Generated archives and local backups
 *.zip
@@ -90,3 +93,23 @@ Thumbs.db
 *.zst
 *.bak
 *.backup
+
+# Local Windows programs, launch shortcuts and package outputs
+*.exe
+*.dll
+*.lnk
+OptiEVE.install
+OptiEVE.profile
+/Data/
+/desktop/Data/
+**/Data/Local State
+**/Data/Session/
+**/Data/CrashDumps/
+**/Data/Logs/
+**/Data/Temp/
+*.exe.partial
+*.zip.partial
+*.exe.sha256
+*.zip.sha256
+*.exe.sha256.partial
+*.zip.sha256.partial

@@ -1,9 +1,10 @@
 import { ConnectionResponseError, readWorkspacePayload } from './connection-client';
+import { extractionSchedule, overviewDate } from './overview-summary';
 import type { CorporationWorkspace, CorporationWorkspaceColumn, CorporationWorkspaceRequest } from './corporation-workspace-types';
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === 'string' && value.length <= 2048;
-const date = (value: unknown): value is string => typeof value === 'string' && value.length <= 64 && Number.isFinite(Date.parse(value));
+const date = (value: unknown): value is string => overviewDate(value) !== null;
 const metadataDate = (value: unknown): value is string => typeof value === 'string' && value.length === 24 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const nullableDate = (value: unknown) => value === null || metadataDate(value);
 const id = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
@@ -75,8 +76,7 @@ export function corporationWorkspaceResponse(value: unknown, args: CorporationWo
     }
     if (args.view === 'order_history' && (latestIssue === null || !metadataDate(row.cells.issued) || Date.parse(row.cells.issued) > latestIssue)) return invalid();
     if (args.view === 'extractions' && (!id(row.cells.structure) || !id(row.cells.moon) || row.id !== String(row.cells.structure) ||
-        !date(row.cells.start) || !date(row.cells.arrival) || !date(row.cells.decay) ||
-        Date.parse(row.cells.start) > Date.parse(row.cells.arrival) || Date.parse(row.cells.arrival) > Date.parse(row.cells.decay) ||
+        !extractionSchedule(row.cells.start, row.cells.arrival, row.cells.decay) ||
         typeof row.cells.phase !== 'string' || !extractionPhases.includes(row.cells.phase))) return invalid();
     if (args.view === 'freelance_jobs' && (!uuid(row.id) || !text(row.cells.name) || typeof row.cells.state !== 'string' || !freelanceStates.includes(row.cells.state) ||
         !integer(row.cells.current, 0, Number.MAX_SAFE_INTEGER) || !integer(row.cells.desired, 0, Number.MAX_SAFE_INTEGER) ||

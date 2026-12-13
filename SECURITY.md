@@ -1,6 +1,22 @@
 # OptiEVE security and operation
 
-OptiEVE is intended for private installations behind a trusted authentication gateway. Public source availability does not make a deployment safe for anonymous access. See [README.md](README.md#set-up-a-separate-deployment) for installation requirements.
+OptiEVE is intended for private use. Hosted installations require a trusted authentication gateway. See [README.md](README.md#set-up-a-separate-deployment) for installation requirements.
+
+## Windows desktop
+
+Use a Windows account you control. Anyone who can run programs as that user may be able to access the data. Use a trusted build and keep its executable, libraries and application files together in a folder other users cannot modify. A checksum detects changes to a known package. It does not authenticate whoever supplied it.
+
+Portable stores its profile in `Data` beside `OptiEVE.exe`. Extract into a private, writable folder. Anyone who can read that folder can see local metadata. Never upload a used copy, include it in a repository or send it to someone else. Share the untouched ZIP. Deleting the extracted folder also deletes that copy's local history. Windows and the external sign-in browser manage their own records.
+
+Setup stages program files under the current user's Programs directory and can add a Start menu shortcut. Its separate profile remains under `%APPDATA%\OptiEVE Desktop`. Earlier ZIP builds used this profile too. Portable does not migrate or synchronize it. Uninstalling Setup preserves its profile and previous builds. Removing either version leaves EVE grants in place.
+
+The desktop main process uses a per-profile SQLite database. Windows protects a randomly generated encryption key. Tokens, sign-in verifiers and saved wallet observations are encrypted. The database also contains readable metadata such as character and corporation identifiers, names, selected permissions and history preferences. Keep the entire profile private, including its key, temporary journals and Chromium state. Losing the key can make encrypted data unusable.
+
+Close OptiEVE before backing up the profile. Restore the entire folder as a unit under the same Windows account. Desktop checks that the protected key belongs with the database before applying upgrades. If startup fails after a restore, keep the restored files intact and locate a matching backup. A new key cannot recover old records.
+
+Sign in only in your browser on EVE’s login page. A temporary listener accepts the matching return on `127.0.0.1:46731`. It closes after the return, cancellation, timeout or app exit. Never share callback URLs from browser history. The desktop app offers no web dashboard or MCP service to other processes.
+
+Confirm **Disconnect and erase history** to remove the character’s connection and saved history and cancel all your pending sign-ins in the current desktop profile only. Other desktop profiles and hosted instances keep their own records. Use [EVE Authorized Applications](https://developers.eveonline.com/authorized-apps) to revoke access at EVE. Neither action removes saved exports or backups.
 
 ## Authentication and deployment
 
@@ -18,7 +34,7 @@ Most account data is fetched on demand and held in the requested view. Raw chara
 
 Saved character-wallet history is disabled by default. Enabling it requires an explicit retention choice, and capture is manual. Retention choices are 30, 90 or 365 days; reads exclude expired events and later history mutations physically prune them. No background collector or scheduled cleanup is installed. Pausing retains saved events; erasing clears the history payload and disables collection. Reducing retention can remove events. These operations do not erase earlier chat results or external backups.
 
-Disconnect removes the stored character authorization, deletes its optional application wallet history and cancels pending sign-ins. It does not remove the saved Client ID, revoke EVE's application grant or erase external copies. Revoke the application separately through EVE when that is required. Start a fresh sign-in to reconnect after disconnecting.
+On the hosted app, Disconnect removes the stored character authorization, deletes its saved wallet history and cancels all your pending sign-ins in that instance only. It does not remove the saved Client ID, revoke EVE's application grant or erase external copies. Revoke the application separately through EVE when that is required. Start a fresh sign-in to reconnect after disconnecting.
 
 ## Updates, backups and recovery
 

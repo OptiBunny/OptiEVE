@@ -35,7 +35,7 @@ export function WalletHistoryResults({ result }: { result: WalletHistoryView }) 
       {lastCapture?.latestPageCompletedAt && <p>The clock reached {time(lastCapture.latestPageCompletedAt)} while reading the journal, then moved back before the capture finished.</p>}
       <p>Each manual capture reads at most {result.limits.maxPages} pages. Saved history is bounded to {result.limits.maxEvents.toLocaleString()} entries.</p><p>{result.precisionPolicy}</p>{result.limitations.map((note, index) => <p key={index}>{note}</p>)}
     </details>
-    <p className="overview-hint">The connected OptiEVE tools in your private ChatGPT chat use this same report. Ask for saved wallet cash flow for a character and period; a report does not trigger a capture.</p>
+    <p className="overview-hint">ChatGPT can report on wallet history saved by your hosted connection. It cannot read history saved in the desktop app. In either version, viewing a report does not trigger a capture.</p>
   </div>;
 }
 

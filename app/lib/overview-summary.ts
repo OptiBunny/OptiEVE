@@ -122,12 +122,28 @@ export type OverviewSummary = { metrics: OverviewMetric[]; message: string; part
 // These projections are shared by overview cards and manually loaded tables.
 // Free-text descriptions, identities, configuration and unknown fields never
 // leave the provider response through these projections.
+// Compare the local fraction separately from the normalized UTC second.
+// Date.parse alone discards digits after milliseconds, so two distinct
+// instants can appear equal. Retain the dashboard's millisecond display.
+export function extractionSchedule(start: unknown, arrival: unknown, decay: unknown) {
+  function instant(value: unknown) {
+    if (typeof value !== 'string') return null;
+    const utc = overviewDate(value);
+    if (!utc) return null;
+    const fraction = (/\.(\d+)/.exec(value)?.[1] ?? '').padEnd(9, '0');
+    return { utc, order: utc.slice(0, 19) + fraction };
+  }
+  const first = instant(start), next = instant(arrival), last = instant(decay);
+  if (!first || !next || !last || next.order < first.order || last.order < next.order) return null;
+  return { start: first.utc, arrival: next.utc, decay: last.utc };
+}
+
 export function extractionRows(data: unknown) {
   return rows(data, 'structure_id').map(row => {
     if (!integer(row.moon_id, 1)) return invalid();
-    const start = date(row.extraction_start_time), arrival = date(row.chunk_arrival_time), decay = date(row.natural_decay_time);
-    if (arrival < start || decay < arrival) return invalid();
-    return { structure: row.structure_id as number, moon: row.moon_id, start: new Date(start).toISOString(), arrival: new Date(arrival).toISOString(), decay: new Date(decay).toISOString() };
+    const schedule = extractionSchedule(row.extraction_start_time, row.chunk_arrival_time, row.natural_decay_time);
+    if (!schedule) return invalid();
+    return { structure: row.structure_id as number, moon: row.moon_id, ...schedule };
   });
 }
 export function boundedOverviewText(value: string, maximum = 256): string {
