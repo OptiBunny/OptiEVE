@@ -1,16 +1,17 @@
 import type { Overview, OverviewArgs, OverviewMetric, OverviewSection } from './overview-types';
-import { ConnectionResponseError } from './connection-client';
+import { ConnectionResponseError, readWorkspacePayload } from './connection-client';
 
 const sectionIds = ['wallet', 'training', 'orders', 'industry', 'contracts', 'projects', 'extractions', 'freelance'];
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === 'string' && value.length <= 2048;
-const date = (value: unknown): value is string => typeof value === 'string' && value.length <= 64 && Number.isFinite(Date.parse(value));
-function nullableDate(value: unknown): boolean {
-  if (value === null) return true;
-  if (!date(value)) return false;
-  const canonical = new Date(value).toISOString();
+function date(value: unknown): value is string {
+  if (typeof value !== 'string' || (value.length !== 20 && value.length !== 24)) return false;
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return false;
+  const canonical = new Date(time).toISOString();
   return canonical.length === 24 && (value === canonical || value === canonical.replace('.000Z', 'Z'));
 }
+const nullableDate = (value: unknown): boolean => value === null || date(value);
 const identifier = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 function metric(value: unknown): value is OverviewMetric {
   return record(value) && text(value.label) && (text(value.value) || typeof value.value === 'number' && Number.isFinite(value.value)) &&
@@ -39,30 +40,8 @@ export function overviewResponse(value: unknown, args: OverviewArgs): Overview {
 }
 
 export async function overviewRequest(args: OverviewArgs, signal: AbortSignal): Promise<Overview> {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  signal.addEventListener('abort', abort, { once: true });
-  if (signal.aborted) controller.abort();
-  const timer = setTimeout(abort, 75000);
-  try {
-    const response = await fetch('/api/eve/overview', {
-      method: 'POST', cache: 'no-store', signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args),
-    });
-    if (response.status === 401) {
-      void response.body?.cancel().catch(() => {});
-      throw new ConnectionResponseError('Sign in to this private connector to load your overview.', 401);
-    }
-    let value: unknown;
-    try { value = await response.json(); } catch { throw new ConnectionResponseError('The overview service returned an unreadable response. Please try again.'); }
-    if (!response.ok) throw new ConnectionResponseError(record(value) && text(value.error) && value.error.length <= 512 && value.error.trim()
-      ? value.error : 'The overview could not be loaded. Please try again.', response.status);
-    return overviewResponse(value, args);
-  } catch (error) {
-    if (controller.signal.aborted) throw new ConnectionResponseError(signal.aborted ? 'Overview request cancelled.' : 'The overview took too long to respond. Please try again.');
-    if (error instanceof ConnectionResponseError) throw error;
-    throw new ConnectionResponseError('Could not reach the overview service. Please try again.');
-  } finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
+  const value = await readWorkspacePayload('overview', args, signal);
+  return overviewResponse(value, args);
 }
 
 export function formatMetric(metric: OverviewMetric): string {
