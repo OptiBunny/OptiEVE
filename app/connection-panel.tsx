@@ -1,5 +1,5 @@
 'use client';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { callbackError, connectionAccessPreset, connectionRequest, connectionStatus, ConnectionResponseError, reconnectAuthorization, reconnectReviewIsCurrent, reviewReconnect, selectedConnectionScopes, signInUrl, type ConnectionStatus, type ReconnectReview } from './lib/connection-client';
 import OverviewPanel from './overview-panel';
 import { overviewDestination, type OverviewShortcut, type OverviewDestination } from './lib/overview-navigation';
@@ -43,13 +43,25 @@ function SetupCopyControls({status, scopes, statusLoading}: {status: ConnectionS
 }
 
 type DesktopSignIn = { start: (url:string)=>Promise<void>; cancel: ()=>Promise<void> };
-export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
+const emptyWorkspace = { characters: [] };
+const subscribeToPreview = () => () => {};
+
+export function LocalPreview({signedIn}:{signedIn:boolean}) {
+ const ready = useSyncExternalStore(subscribeToPreview, () => true, () => false);
+ if (signedIn && !ready) return <main className="shell"><p className="notice" role="status">Loading the local dashboard…</p></main>;
+ return <ConnectionPanel key={signedIn ? 'preview' : 'welcome'} preview={signedIn ? 'signed-in' : 'signed-out'} />;
+}
+
+type ConnectionPanelProps = { desktop?: DesktopSignIn; preview?: never } |
+ { desktop?: never; preview: 'signed-in' | 'signed-out' };
+
+export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={}){
  const [waiting,setWaiting]=useState(false);
  const cancelSignInButton=useRef<HTMLButtonElement|null>(null);
  const startSignInButton=useRef<HTMLButtonElement|null>(null);
  const restoreSignIn=useRef(false);
  const [status,setStatus]=useState<ConnectionStatus|null>(null),[clientId,setClientId]=useState(''),[corporation,setCorporation]=useState(false),[busy,setBusy]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('');
- const [statusLoading,setStatusLoading]=useState(true),[statusError,setStatusError]=useState(''),[signedOut,setSignedOut]=useState(false);
+ const [statusLoading,setStatusLoading]=useState(!preview),[statusError,setStatusError]=useState(''),[signedOut,setSignedOut]=useState(false);
  const disconnectScope=desktop?'this desktop profile':'this hosted instance';
  const [disconnectId,setDisconnectId]=useState<number|null>(null);
  const [tab,setTab]=useState<WorkspaceDestination>('overview');
@@ -125,6 +137,8 @@ export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
  },[desktop]);
  const invalidateStatusRequests=useCallback(()=>{requestSequence.current++;navigationEpoch.current++;navigationState.current.ready=false;},[]);
  useEffect(()=>{
+  // The mock has no EVE connection, D1 database or OAuth return state.
+  if(preview)return;
   void reload();
   const q=new URLSearchParams(location.search);
   // Consume browser-only OAuth redirect state once, after server hydration.
@@ -134,7 +148,7 @@ export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
   if(q.get('eve')==='cancelled')setError('EVE authorization was cancelled. You can start again below.');
   if(q.size)history.replaceState(null,'','/');
   return invalidateStatusRequests;
- },[reload,invalidateStatusRequests,desktop]);
+ },[reload,invalidateStatusRequests,desktop,preview]);
  async function connect() {
   setDisconnectId(null);
   setNotice('');
@@ -208,13 +222,17 @@ export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
  const selection={corporation,corporationFeatures};
  const validSelection=features.length===0?corporationFeatures.length===0:corporationFeatures.every(id=>features.some(feature=>feature.id===id));
  const scopes=reconnectReview?.scopes??(status&&validSelection?selectedConnectionScopes(status,selection):[]);
+ // Share the empty workspaces without fabricating a client ID, grants or callback.
+ const workspace=preview==='signed-in'?emptyWorkspace:status;
  return <main className="shell">
-  <header><div className="brand"><span className="mark">O</span><span>Opti<span className="muted">EVE</span></span></div><span className="badge">{desktop?'DESKTOP · READ ONLY':'PRIVATE · READ ONLY'}</span></header>
+  <header><div className="brand"><span className="mark">O</span><span>Opti<span className="muted">EVE</span></span></div><span className="badge">{preview?'LOCAL PREVIEW':desktop?'DESKTOP · READ ONLY':'PRIVATE · READ ONLY'}</span></header>
   <section className="hero">
-   <p className="eyebrow">{desktop?'SAVED ON THIS PC':'YOUR OPERATIONS, CONNECTED'}</p>
+   <p className="eyebrow">{preview?'SYNTHETIC DATA':desktop?'SAVED ON THIS PC':'YOUR OPERATIONS, CONNECTED'}</p>
    <h1>Your EVE operations,<br/>at a glance.</h1>
-   <p className="intro">{desktop?'Explore the demo offline or connect a character to review your finances, training and industry. Portable saves history in its Data folder. Setup uses your Windows profile.':'A private overview of your finances, training and work in progress. Connect your characters and bring the details into the conversation.'}</p>
+   <p className="intro">{preview==='signed-out'?'Try the manufacturing demo or use a mock sign-in to explore the dashboard. No account is required.':preview?'Signed in locally with a sample identity. Explore the empty workspaces or try a manufacturing job with sample data.':desktop?'Explore the demo offline or connect a character to review your finances, training and industry. Portable saves history in its Data folder. Setup uses your Windows profile.':'A private overview of your finances, training and work in progress. Connect your characters and bring the details into the conversation.'}</p>
    <div className="hero-actions">
+    {preview==='signed-out'&&<a className="button primary" href="/signin-with-chatgpt?return_to=%2F" target="_top">Try mock sign-in</a>}
+    {preview==='signed-in'&&<a className="button secondary" href="/signout-with-chatgpt?return_to=%2F" target="_top">Sign out of preview</a>}
     {status&&!statusLoading&&!status.characters.length&&tab!=='connections'&&<button type="button" className="button primary" onClick={()=>selectTab('connections')}>Connect a character</button>}
     <a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a>
    </div>
@@ -223,36 +241,42 @@ export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
    <span role="status" id="browser-step">Finish EVE sign-in in your browser, then return here.</span>{' '}
    <button ref={cancelSignInButton} type="button" className="small" aria-describedby="browser-step" onClick={()=>void cancelSignIn()}>Cancel sign-in</button>
   </div>}
+  {preview!=='signed-out'&&<>
   <button type="button" className="workspace-skip" onClick={focusWorkspace}>Skip to workspace content</button>
   <WorkspaceNavigation current={tab} select={selectTab}/>
   <div ref={workspaceContent} className="workspace-content" role="region" aria-label="Workspace content" tabIndex={-1}>
   {!handoffIsCurrent&&<p className="overview-state" role="status">Connection selection changed. Open the overview or choose a workspace again.</p>}
   {error&&<div className="alert" role="alert">{error}</div>}{notice&&<div className="notice" role="status">{notice}</div>}
   {statusError&&<div className="alert" role="alert"><p>{statusError}</p>{signedOut&&<a className="button secondary" href="/signin-with-chatgpt?return_to=%2F" target="_top">Sign in with ChatGPT</a>} <button className="small" disabled={statusLoading||busy} onClick={()=>void reload()}>Try again</button></div>}
-  {tab==='training'&&status&&!statusLoading&&handoffIsCurrent&&<CharacterAnalyticsPanel key={'training-'+JSON.stringify(status.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='clones'&&status&&!statusLoading&&<CloneAnalyticsPanel key={'clones-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='calendar'&&status&&!statusLoading&&<CalendarAnalyticsPanel key={'calendar-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='freelance'&&status&&!statusLoading&&handoffIsCurrent&&<PersonalFreelancePanel key={'freelance-'+JSON.stringify(status.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='contacts'&&status&&!statusLoading&&handoffIsCurrent&&<ContactsAnalyticsPanel key={'contacts-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='notifications'&&status&&!statusLoading&&handoffIsCurrent&&<NotificationsAnalyticsPanel key={'notifications-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='mail'&&status&&!statusLoading&&handoffIsCurrent&&<MailAnalyticsPanel key={'mail-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='fittings'&&status&&!statusLoading&&handoffIsCurrent&&<SavedFittingsPanel key={'fittings-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='historicalOrders'&&status&&!statusLoading&&<HistoricalOrdersPanel key={'historicalOrders-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='orders'&&status&&!statusLoading&&handoffIsCurrent&&<OrderAnalyticsPanel key={'orders-'+JSON.stringify(status.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='training'&&workspace&&!statusLoading&&handoffIsCurrent&&<CharacterAnalyticsPanel key={'training-'+JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='clones'&&workspace&&!statusLoading&&<CloneAnalyticsPanel key={'clones-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='calendar'&&workspace&&!statusLoading&&<CalendarAnalyticsPanel key={'calendar-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='freelance'&&workspace&&!statusLoading&&handoffIsCurrent&&<PersonalFreelancePanel key={'freelance-'+JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='contacts'&&workspace&&!statusLoading&&handoffIsCurrent&&<ContactsAnalyticsPanel key={'contacts-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='notifications'&&workspace&&!statusLoading&&handoffIsCurrent&&<NotificationsAnalyticsPanel key={'notifications-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='mail'&&workspace&&!statusLoading&&handoffIsCurrent&&<MailAnalyticsPanel key={'mail-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='fittings'&&workspace&&!statusLoading&&handoffIsCurrent&&<SavedFittingsPanel key={'fittings-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='historicalOrders'&&workspace&&!statusLoading&&<HistoricalOrdersPanel key={'historicalOrders-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='orders'&&workspace&&!statusLoading&&handoffIsCurrent&&<OrderAnalyticsPanel key={'orders-'+JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
   {tab==='marketHistory'&&status&&!statusLoading&&<MarketHistoryPanel key={'market-history-'+JSON.stringify(status.characters)} openConnections={()=>selectTab('connections')}/>}
-  {tab==='market'&&status&&!statusLoading&&<MarketTransactionsPanel key={'market-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='contracts'&&status&&!statusLoading&&handoffIsCurrent&&<ContractsAnalyticsPanel key={'contracts-'+JSON.stringify(status.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} initialEntity={seed?.target.entity} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='blueprints'&&status&&!statusLoading&&<BlueprintAnalyticsPanel key={'blueprints-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='inventory'&&status&&!statusLoading&&<InventoryAnalyticsPanel key={'inventory-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='jobs'&&status&&!statusLoading&&handoffIsCurrent&&<IndustryAnalyticsPanel key={'jobs-'+JSON.stringify(status.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} initialEntity={seed?.target.entity} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='wallet'&&status&&!statusLoading&&handoffIsCurrent&&<div key={'wallet-'+JSON.stringify(status.characters)+(seed?':'+seed.generation:'')}><WalletAnalyticsPanel initialCharacterId={seed?.shortcut.characterId} characters={status.characters} openConnections={()=>selectTab('connections')}/><WalletHistoryPanel initialCharacterId={seed?.shortcut.characterId} characters={status.characters} openConnections={()=>selectTab('connections')}/></div>}
-  {tab==='overview'&&status&&!statusLoading&&<OverviewPanel onOpenSection={navigationReady?openOverviewSection:undefined} key={JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='corporation'&&status&&!statusLoading&&handoffIsCurrent&&<CorporationPanel key={JSON.stringify(status.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} initialView={seed?.target.corporationView} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='reputation'&&status&&!statusLoading&&<CharacterPanel key={'reputation-'+JSON.stringify(status.characters)} mode="reputation" characters={status.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='industry'&&status&&!statusLoading&&<CharacterPanel key={'industry-'+JSON.stringify(status.characters)} mode="industry" characters={status.characters} openConnections={()=>selectTab('connections')}/> }
-  {tab==='manufacturing'&&status&&!statusLoading&&<ManufacturingPanel key={'manufacturing-'+JSON.stringify(status.characters)} characters={status.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='market'&&workspace&&!statusLoading&&<MarketTransactionsPanel key={'market-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='contracts'&&workspace&&!statusLoading&&handoffIsCurrent&&<ContractsAnalyticsPanel key={'contracts-'+JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} initialEntity={seed?.target.entity} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='blueprints'&&workspace&&!statusLoading&&<BlueprintAnalyticsPanel key={'blueprints-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='inventory'&&workspace&&!statusLoading&&<InventoryAnalyticsPanel key={'inventory-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='jobs'&&workspace&&!statusLoading&&handoffIsCurrent&&<IndustryAnalyticsPanel key={'jobs-'+JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} initialEntity={seed?.target.entity} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='wallet'&&workspace&&!statusLoading&&handoffIsCurrent&&<div key={'wallet-'+JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')}><WalletAnalyticsPanel initialCharacterId={seed?.shortcut.characterId} characters={workspace.characters} openConnections={()=>selectTab('connections')}/><WalletHistoryPanel initialCharacterId={seed?.shortcut.characterId} characters={workspace.characters} openConnections={()=>selectTab('connections')}/></div>}
+  {tab==='overview'&&workspace&&!statusLoading&&<OverviewPanel onOpenSection={navigationReady?openOverviewSection:undefined} key={JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='corporation'&&workspace&&!statusLoading&&handoffIsCurrent&&<CorporationPanel key={JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} initialView={seed?.target.corporationView} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='reputation'&&workspace&&!statusLoading&&<CharacterPanel key={'reputation-'+JSON.stringify(workspace.characters)} mode="reputation" characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
+  {tab==='industry'&&workspace&&!statusLoading&&<CharacterPanel key={'industry-'+JSON.stringify(workspace.characters)} mode="industry" characters={workspace.characters} openConnections={()=>selectTab('connections')}/> }
+  {tab==='manufacturing'&&workspace&&!statusLoading&&<ManufacturingPanel demo={!!preview} key={'manufacturing-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
   {tab!=='connections'&&statusLoading&&<p className="overview-state" role="status">Loading connection status…</p>}
-  {tab==='connections'&&<div className="grid"><section className="panel"><div className="section-title"><span className="step">01</span><h2>{status?.configured?'EVE application ready':'Register your EVE application'}</h2></div>
+  {preview&&(tab==='connections'||tab==='marketHistory')&&<section className="panel overview-empty">
+   <h2>{tab==='connections'?'Connecting a character':'Regional market history'}</h2>
+   <p>The local preview uses sample data. To use live EVE data, open the Windows app or follow the Hosted setup guide in the README.</p>
+   <a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a>
+  </section>}
+  {!preview&&tab==='connections'&&<div className="grid"><section className="panel"><div className="section-title"><span className="step">01</span><h2>{status?.configured?'EVE application ready':'Register your EVE application'}</h2></div>
    <p>{desktop?'Register the desktop callback separately. Sign-in opens in your browser. Return here to check the result.':'This one-time setup gives your private connector permission to use EVE’s official sign-in.'}</p>
    {status&&!statusLoading&&!status.configured&&<><a className="button secondary" href="https://developers.eveonline.com/applications" target="_blank" rel="noreferrer">Open EVE Developer Applications ↗</a><ol><li>Create an application named <strong>OptiEVE</strong>.</li><li>Select <strong>Authentication &amp; API Access</strong> if a connection type is requested.</li><li>Use the callback URL below and add the read scopes shown.</li><li>Create the application, then copy its <strong>Client ID</strong> here.</li></ol></>}
    <SetupCopyControls status={statusLoading?null:status} scopes={statusLoading?[]:scopes} statusLoading={statusLoading}/>
@@ -295,6 +319,7 @@ export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
     </div>}
    </div>)}{desktop?<p>ChatGPT uses a separate hosted connection. It cannot access this desktop profile.</p>:<><p>In ChatGPT, select <strong>OptiEVE</strong> from your personal plugins. Then ask: “Summarize my market orders and inventory.”</p><a className="text-link" href="https://chatgpt.com/plugins" target="_blank" rel="noreferrer">Open ChatGPT Plugins ↗</a></>}</section></div></div>}
   </div>
-  <footer>Check source and report timestamps when reading freshness and schedules. Connected through CCP’s ESI API · {desktop?'Windows protects the token key. Character details and history use local storage.':'Access credentials stay encrypted on the server'} · <a href="https://developers.eveonline.com/authorized-apps" target="_blank" rel="noreferrer">Manage EVE authorization ↗</a></footer>
+  </>}
+  {!preview&&<footer>Check source and report timestamps when reading freshness and schedules. Connected through CCP’s ESI API · {desktop?'Windows protects the token key. Character details and history use local storage.':'Access credentials stay encrypted on the server'} · <a href="https://developers.eveonline.com/authorized-apps" target="_blank" rel="noreferrer">Manage EVE authorization ↗</a></footer>}
   </main>;
 }
