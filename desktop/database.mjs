@@ -112,6 +112,10 @@ function adapter(db) {
     clearPendingSignIns(user) {
       db.prepare('DELETE FROM eve_oauth_states WHERE user_id = ?').run(user);
     },
+    clearInterruptedRefreshes(user) {
+      db.prepare(`UPDATE eve_connections SET refresh_lock = NULL, refresh_until = NULL
+        WHERE user_id = ? AND (refresh_lock IS NOT NULL OR refresh_until IS NOT NULL)`).run(user);
+    },
     async batch(statements) {
       return transaction(db, () => statements.map(item => {
         const write = writes.get(item);

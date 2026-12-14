@@ -14,8 +14,12 @@ export function createService({ database, tokenKey, capability, browser, navigat
   const localUser = 'local-profile';
   // The return listener belongs to this process. A prior sign-in cannot
   // resume, including when a previous run ended without a shutdown event.
-  try { database.clearPendingSignIns(localUser); }
-  catch (error) { database.close(); throw error; }
+  try {
+    database.clearPendingSignIns(localUser);
+    // The launcher already owns this profile's single-instance lock.
+    // No earlier process can finish a refresh in this database now.
+    database.clearInterruptedRefreshes(localUser);
+  } catch (error) { database.close(); throw error; }
   Object.assign(env, { DB: database, EVE_TOKEN_KEY: tokenKey, EVE_SITE_ORIGIN: serviceOrigin });
   const identity = { 'oai-authenticated-user-id': localUser };
   let pending;

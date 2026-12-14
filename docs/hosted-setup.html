@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-FXRhbeQI4Xr7g9ff2luMmIs9sw/RA6uGPycIUb7PVnU='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-M6vTc0zaENiz2mavQY13mQ4AsrkOOD3sYjto6LFNDxg='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Connect OptiEVE to ChatGPT</title>
 <style>
@@ -58,7 +58,7 @@ footer{font-size:.92rem;margin:1.4rem 0}
 </header>
 <h1>Connect OptiEVE to your ChatGPT</h1>
 <p>Keep this guide open alongside ChatGPT. It works offline and never asks for a password or key.</p>
-<noscript><p>Open START-HERE.md for the same instructions without JavaScript.</p></noscript>
+<p>If the controls don’t work, open <strong>START-HERE.md</strong> in Hosted or <strong>docs/hosted-setup.md</strong> in Source. Already started? Return to the same chat and resume setup on the existing Site.</p>
 <nav aria-label="Setup steps">
 <button data-step="1" aria-current="step"><span>01</span> Create Site</button>
 <button data-step="2"><span>02</span> Check URLs</button>
@@ -103,7 +103,7 @@ Build with the supplied scripts. Use synthetic data for preview. Before publishi
 <h3>Compare before signing in</h3>
 <p>Open your private dashboard from Sites. In <strong>Setup → Connections</strong>, compare its callback to the one shown here. They must match exactly.</p>
 <p>The helper checks the format locally. It cannot verify ownership, deployment or permissions.</p>
-<details><summary>Different address or custom domain?</summary><p>Use the address and callback shown inside your own dashboard. If they disagree with your intended origin, correct EVE_SITE_ORIGIN on the same Site before continuing. Never replace the database key to fix a URL.</p></details>
+<details><summary>Different address or custom domain?</summary><p>Clear the Site address above and select Next. Use the address and callback shown inside your own dashboard. If they disagree with your intended origin, correct EVE_SITE_ORIGIN on the same Site before continuing. Never replace the database key to fix a URL.</p></details>
 </aside></div>
 </section>
 <section id="step3" aria-labelledby="title3" hidden>
@@ -111,7 +111,7 @@ Build with the supplied scripts. Use synthetic data for preview. Before publishi
 <div class="count">Step 3 of 4</div><h2 tabindex="-1" id="title3">Authorize one character</h2>
 <ol>
 <li>In your Site, open <strong>Setup → Connections</strong>. Choose <strong>Character only</strong> to start. Expand <strong>Application details &amp; read scopes</strong> and review the list.</li>
-<li>Open <a href="https://developers.eveonline.com/applications" target="_blank" rel="noopener noreferrer">EVE Developer Applications</a> and register an application for OptiEVE. Choose <strong>Authentication &amp; API Access</strong> if prompted. Supply your website and exact callback from step 2. Add the listed read scopes.</li>
+<li>Open <a href="https://developers.eveonline.com/applications" target="_blank" rel="noopener noreferrer">EVE Developer Applications</a> and register an application for OptiEVE. Choose <strong>Authentication &amp; API Access</strong> if prompted. Use the website and callback you checked in step 2 or the exact addresses from your configured dashboard. Add the listed read scopes.</li>
 <li>Copy only the public <strong>Client ID</strong> into the Site’s Connections screen. Select <strong>Continue to EVE sign-in</strong>. Review the permissions and choose your character on EVE’s website.</li>
 <li>Back in OptiEVE, open <strong>Character → Overview</strong> and choose <strong>Load overview</strong>. Confirm it shows your character.</li>
 </ol>
@@ -191,7 +191,7 @@ function update() {
   byId('origin').setAttribute('aria-invalid', String(Boolean(raw && !site)));
   byId('hint').classList.toggle('bad', Boolean(raw && !site));
   byId('hint').textContent = site ? 'Format accepted. Compare both values with your dashboard.' :
-    raw ? 'Use only https:// and your full chatgpt.site hostname.' : '';
+    raw ? 'Enter only https:// and your full chatgpt.site hostname, or clear this field to use your dashboard addresses.' : 'For a custom domain, leave this field empty and use the website and callback shown in your dashboard.';
 }
 async function copy(id) {
   resetNotice();
@@ -217,6 +217,9 @@ byId('next').addEventListener('click', () => {
     byId('origin').value = '';
     update();
     show(1);
+  } else if (current === 2 && byId('origin').value && !parseOrigin(byId('origin').value)) {
+    update();
+    byId('origin').focus();
   } else show(current + 1);
 });
 byId('origin').addEventListener('input', update);

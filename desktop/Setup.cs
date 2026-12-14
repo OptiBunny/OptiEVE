@@ -114,10 +114,11 @@ internal sealed class Setup : Form
             : "Install for this Windows account. Open the dashboard offline to try the manufacturing demo or connect a character later.";
         menu.Text = "Add a shortcut to the &Start menu";
         menu.AutoSize = true;
-        menu.Enabled = Directory.Exists(Path.GetDirectoryName(target.Shortcut)) && !File.Exists(target.Shortcut);
+        menu.Enabled = target.CanAddShortcut;
         menu.Checked = menu.Enabled;
         if (!menu.Enabled) menu.Text = File.Exists(target.Shortcut) ?
-            "An existing Start menu shortcut will stay in place." : "The Start menu is unavailable.";
+            "An existing Start menu shortcut will stay in place." : Directory.Exists(target.Shortcut) ?
+            "A folder already uses the shortcut name." : "The Start menu is unavailable.";
         bar.Dock = DockStyle.Top;
         bar.Height = 8;
         bar.AccessibleName = "Setup progress";
@@ -237,6 +238,8 @@ internal sealed class Setup : Form
             if (result.Backup != null) status.Text += "\r\nSetup saved the previous build in " + Path.GetFileName(result.Backup) + ".";
             if (result.ShortcutRetained) status.Text = "Setup left a busy or modified shortcut in the Start menu.";
             if (installed && shortcut && !result.LinkCreated) status.Text += "\r\nSetup could not add a new Start menu shortcut.";
+            if (result.RemainingShortcut != null)
+                status.Text += "\r\nUnused shortcut left in %LOCALAPPDATA%\\Programs\r\n" + result.RemainingShortcut;
         }
         primary.Text = "&Open OptiEVE";
         primary.Visible = primary.Enabled = installed;

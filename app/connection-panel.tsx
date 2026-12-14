@@ -17,8 +17,8 @@ import {
 type CopyField = 'callback' | 'scopes';
 type SetupCopy = { field: CopyField; value: string; state: 'pending' | 'copied' | 'unavailable' };
 
-function SetupCopyControls({status, origin, scopes, statusLoading}: {status: ConnectionStatus | null; origin: string; scopes: readonly string[]; statusLoading: boolean}) {
- const callbackUrl = status?.callbackUrl || (origin ? origin + '/eve/callback' : '');
+function SetupCopyControls({status, scopes, statusLoading}: {status: ConnectionStatus | null; scopes: readonly string[]; statusLoading: boolean}) {
+ const callbackUrl = status?.callbackUrl ?? '';
  const scopeList = scopes.join('\n');
  const [attempt, setAttempt] = useState<SetupCopy | null>(null);
  if (attempt && attempt.value !== (attempt.field === 'callback' ? callbackUrl : scopeList)) {
@@ -35,8 +35,8 @@ function SetupCopyControls({status, origin, scopes, statusLoading}: {status: Con
  }
 
  return <>
-   <label>Callback URL</label><div className="copy"><code>{callbackUrl || 'Loading callback URL…'}</code><button disabled={!callbackUrl} onClick={()=>copy('callback', callbackUrl)}>Copy</button></div>
-   <details><summary>Application details &amp; read scopes</summary><p>Website URL: <a href={status?.setupUrl||origin||undefined}>{status?.setupUrl||origin||'Loading website URL…'}</a></p><p>Description: Private read-only review of EVE character data.</p><p>Add these scopes to the developer application. This list matches your access selection in Step 2, including the exact retained permissions when reviewing a reconnect.</p><pre>{scopes.length?scopeList:statusLoading?'Loading scope list…':'No supported permissions are selected. Review Step 2 or reload connection status.'}</pre><button className="small" disabled={!scopes.length} onClick={()=>copy('scopes', scopeList)}>Copy scope list</button><p>EVE calls the planetary-data scope “manage_planets”; OptiEVE uses it only to read your colonies.</p><p>No Client Secret is needed. Your EVE password is entered only on EVE’s login page.</p></details>
+   <label>Callback URL</label><div className="copy"><code>{callbackUrl || (statusLoading ? 'Loading callback URL…' : 'Callback URL unavailable. Retry connection status.')}</code><button disabled={!callbackUrl} onClick={()=>copy('callback', callbackUrl)}>Copy</button></div>
+   <details><summary>Application details &amp; read scopes</summary><p>Website URL: {status ? <a href={status.setupUrl}>{status.setupUrl}</a> : statusLoading ? 'Loading website URL…' : 'Website URL unavailable.'}</p><p>Description: Private read-only review of EVE character data.</p><p>Add these scopes to the developer application. This list matches your access selection in Step 2, including the exact retained permissions when reviewing a reconnect.</p><pre>{scopes.length?scopeList:statusLoading?'Loading scope list…':'No supported permissions are selected. Review Step 2 or reload connection status.'}</pre><button className="small" disabled={!scopes.length} onClick={()=>copy('scopes', scopeList)}>Copy scope list</button><p>EVE calls the planetary-data scope “manage_planets”; OptiEVE uses it only to read your colonies.</p><p>No Client Secret is needed. Your EVE password is entered only on EVE’s login page.</p></details>
    {attempt?.state === 'copied' && <p className="notice" role="status">{attempt.field === 'callback' ? 'Callback URL copied.' : 'Scope list copied.'}</p>}
    {attempt?.state === 'unavailable' && <p className="alert" role="alert">Copy unavailable. Select and copy the {attempt.field === 'callback' ? 'callback URL' : 'scope list'} shown.</p>}
  </>;
@@ -48,7 +48,6 @@ export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
  const cancelSignInButton=useRef<HTMLButtonElement|null>(null);
  const startSignInButton=useRef<HTMLButtonElement|null>(null);
  const restoreSignIn=useRef(false);
- const [origin,setOrigin]=useState('');
  const [status,setStatus]=useState<ConnectionStatus|null>(null),[clientId,setClientId]=useState(''),[corporation,setCorporation]=useState(false),[busy,setBusy]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('');
  const [statusLoading,setStatusLoading]=useState(true),[statusError,setStatusError]=useState(''),[signedOut,setSignedOut]=useState(false);
  const disconnectScope=desktop?'this desktop profile':'this hosted instance';
@@ -108,17 +107,28 @@ export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
  const reload=useCallback(async()=>{
   setNavigationRevision(++navigationEpoch.current);if(handoffRef.current)setTab('overview');handoffRef.current=null;setHandoff(null);navigationState.current.ready=false;
   const sequence=++requestSequence.current;setDisconnectId(null);setStatusLoading(true);setStatusError('');setSignedOut(false);
-  try{const value=connectionStatus(await connectionRequest('status'));if(sequence!==requestSequence.current)return false;setStatus(value);setClientId(value.clientId||'');setReconnectReview(current=>current&&reconnectReviewIsCurrent(value,current)?current:null);return true;}
+  try {
+   const value=connectionStatus(await connectionRequest('status'));
+   if(sequence!==requestSequence.current)return false;
+   // Hosted actions require the configured site origin. Desktop uses a
+   // separate registration website and loopback callback.
+   if(!desktop && (value.setupUrl!==window.location.origin || value.callbackUrl!==window.location.origin+'/eve/callback')) {
+    throw new ConnectionResponseError('The dashboard and EVE registration addresses disagree. Open the configured Site or correct EVE_SITE_ORIGIN on this Site, then try again.');
+   }
+   setStatus(value);
+   setClientId(value.clientId||'');
+   setReconnectReview(current=>current&&reconnectReviewIsCurrent(value,current)?current:null);
+   return true;
+  }
   catch(e){if(sequence!==requestSequence.current)return false;setStatus(null);setReconnectReview(null);setStatusError((e as Error).message);setSignedOut(e instanceof ConnectionResponseError&&e.status===401);return false;}
   finally{if(sequence===requestSequence.current)setStatusLoading(false);}
- },[]);
+ },[desktop]);
  const invalidateStatusRequests=useCallback(()=>{requestSequence.current++;navigationEpoch.current++;navigationState.current.ready=false;},[]);
  useEffect(()=>{
-  // Consume browser-only OAuth redirect state once, after server hydration.
-  // eslint-disable-next-line react-hooks/set-state-in-effect
-  setOrigin(desktop?'':window.location.origin);
   void reload();
   const q=new URLSearchParams(location.search);
+  // Consume browser-only OAuth redirect state once, after server hydration.
+  // eslint-disable-next-line react-hooks/set-state-in-effect
   if(q.get('eve')==='connected')setNotice(desktop?'Character connected on this PC. Load an overview to get started.':'Character connected. Load an overview or use the OptiEVE plugin in ChatGPT.');
   if(q.get('eve')==='failed')setError(callbackError(q.get('reason')));
   if(q.get('eve')==='cancelled')setError('EVE authorization was cancelled. You can start again below.');
@@ -244,8 +254,8 @@ export default function ConnectionPanel({desktop}:{desktop?:DesktopSignIn}={}){
   {tab!=='connections'&&statusLoading&&<p className="overview-state" role="status">Loading connection status…</p>}
   {tab==='connections'&&<div className="grid"><section className="panel"><div className="section-title"><span className="step">01</span><h2>{status?.configured?'EVE application ready':'Register your EVE application'}</h2></div>
    <p>{desktop?'Register the desktop callback separately. Sign-in opens in your browser. Return here to check the result.':'This one-time setup gives your private connector permission to use EVE’s official sign-in.'}</p>
-   {!status?.configured&&<><a className="button secondary" href="https://developers.eveonline.com/applications" target="_blank" rel="noreferrer">Open EVE Developer Applications ↗</a><ol><li>Create an application named <strong>OptiEVE</strong>.</li><li>Select <strong>Authentication &amp; API Access</strong> if a connection type is requested.</li><li>Use the callback URL below and add the read scopes shown.</li><li>Create the application, then copy its <strong>Client ID</strong> here.</li></ol></>}
-   <SetupCopyControls status={status} origin={origin} scopes={scopes} statusLoading={statusLoading}/>
+   {status&&!statusLoading&&!status.configured&&<><a className="button secondary" href="https://developers.eveonline.com/applications" target="_blank" rel="noreferrer">Open EVE Developer Applications ↗</a><ol><li>Create an application named <strong>OptiEVE</strong>.</li><li>Select <strong>Authentication &amp; API Access</strong> if a connection type is requested.</li><li>Use the callback URL below and add the read scopes shown.</li><li>Create the application, then copy its <strong>Client ID</strong> here.</li></ol></>}
+   <SetupCopyControls status={statusLoading?null:status} scopes={statusLoading?[]:scopes} statusLoading={statusLoading}/>
    <label htmlFor="clientId">Client ID</label><input id="clientId" value={clientId} onChange={e=>setClientId(e.target.value)} placeholder="Paste the public Client ID" autoComplete="off" spellCheck={false} disabled={busy||statusLoading||!status||!!status?.characters.length}/>
   </section><div><section ref={accessReview} tabIndex={-1} className="panel access-review" aria-labelledby="authorization-heading"><div className="section-title"><span className="step">02</span><h2 id="authorization-heading">{reconnectReview?'Reconnect '+reconnectReview.name:'Add a character or change access'}</h2></div>
    <p>{reconnectReview?'Review the permissions to keep, then choose this character on EVE’s sign-in page.':'Choose the intended character on EVE’s sign-in page. This selection replaces the requested permissions for that character, or adds a new connection.'}</p>

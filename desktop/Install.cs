@@ -30,6 +30,40 @@ internal sealed class Install
         Shortcut = Path.Combine(programs, Name + ".lnk");
     }
 
+    internal bool CanAddShortcut
+    {
+        get { return Directory.Exists(menu) && !File.Exists(Shortcut) && !Directory.Exists(Shortcut); }
+    }
+
+    private bool PublishShortcut(string pendingLink)
+    {
+        // Another item can take the name after the initial check. Never
+        // overwrite it or report a failed installation of a verified app.
+        try { File.Move(pendingLink, Shortcut); return true; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static string CleanStagedShortcut(string path, string expectedHash)
+    {
+        // An unavailable or changed staging file must not mask the install
+        // result. Only delete the shortcut whose exact bytes we prepared.
+        try
+        {
+            if (FileHash(path) == expectedHash)
+            {
+                File.Delete(path);
+                return null;
+            }
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (InvalidDataException) { }
+        return Path.GetFileName(path);
+    }
+
     internal static Stream Embedded()
     {
         return typeof(Install).Assembly.GetManifestResourceStream("OptiEVE.zip");
@@ -183,6 +217,7 @@ internal sealed class Install
         internal string Backup;
         internal string RemainingFolder;
         internal bool LinkCreated;
+        internal string RemainingShortcut;
         internal bool ShortcutRetained;
         internal bool Removed;
         internal bool Unchanged;
@@ -323,7 +358,7 @@ internal sealed class Install
 
                 string pendingLink = null;
                 string linkHash = updating ? previous[3] : "-";
-                if (shortcut && !File.Exists(Shortcut))
+                if (shortcut && CanAddShortcut)
                 {
                     CheckDirectory(menu);
                     pendingLink = stage + ".lnk";
@@ -352,8 +387,7 @@ internal sealed class Install
                                 File.Replace(change, marker, null);
                             }
                             finally { if (File.Exists(change)) File.Delete(change); }
-                            File.Move(pendingLink, Shortcut);
-                            result.LinkCreated = true;
+                            result.LinkCreated = PublishShortcut(pendingLink);
                         }
                         return result;
                     }
@@ -377,18 +411,13 @@ internal sealed class Install
                             Directory.Move(result.Backup, Destination);
                         throw;
                     }
-                    if (pendingLink != null)
-                    {
-                        try { File.Move(pendingLink, Shortcut); result.LinkCreated = true; }
-                        catch (IOException) { /* Keep the application if the menu changed. */ }
-                        catch (UnauthorizedAccessException) { }
-                    }
+                    if (pendingLink != null) result.LinkCreated = PublishShortcut(pendingLink);
                     return result;
                 }
                 finally
                 {
-                    if (pendingLink != null && File.Exists(pendingLink) && FileHash(pendingLink) == linkHash)
-                        File.Delete(pendingLink);
+                    if (pendingLink != null && !result.LinkCreated)
+                        result.RemainingShortcut = CleanStagedShortcut(pendingLink, linkHash);
                 }
             }
             finally
