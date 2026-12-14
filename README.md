@@ -75,7 +75,9 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open the local URL printed in the terminal, usually `http://localhost:5173`. On the home page, choose **Explore the synthetic manufacturing demo**, or open `/demo` at the same address. You can try the manufacturing planner with sample data before connecting an EVE character. The local preview uses mock sign-in on loopback. For real character data, use a [private hosted deployment](#set-up-a-separate-deployment).
+Open the local URL printed in the terminal, usually `http://localhost:5173`. Choose **Explore the synthetic manufacturing demo** or open `/demo` directly. The demo needs no sign-in, database or API settings.
+
+Choose **Try mock sign-in** to explore the dashboard with an empty local profile. Browse the workspaces, open **Manufacturing** to try sample jobs, then choose **Sign out of preview**. This loopback preview does not use a ChatGPT account or connect to EVE. For real character data, use the [Windows app](#windows-desktop-preview) or a [private hosted deployment](#set-up-a-separate-deployment).
 
 In the demo, leave **Example evidence** on **Complete evidence · shared stock** and choose **Assess job**. Under **Job assessment**, **Additional cash** shows **220.00 ISK**. Switch to **Missing evidence · unknown values** and choose **Assess job** again. The same field now shows **Unknown** because the planner lacks the evidence to price the shortfall.
 
@@ -86,7 +88,7 @@ pnpm build
 pnpm start
 ```
 
-The app runs on Vinext/React and Cloudflare Workers with D1 storage and Sites hosting. The build writes `dist/server/wrangler.json`. The start command runs the built Worker locally with Wrangler on loopback. Publishing, applying hosted migrations, and configuring the authentication gateway are separate steps in [hosted setup](#set-up-a-separate-deployment).
+The app runs on Vinext/React and Cloudflare Workers with D1 storage and Sites hosting. The build writes `dist/server/wrangler.json`. The start command runs the built Worker locally with Wrangler on loopback. You can open `/demo` there. The built Worker expects a hosting gateway for sign-in. Use `pnpm dev` for the local mock. Publishing, applying hosted migrations, and configuring the authentication gateway are separate steps in [hosted setup](#set-up-a-separate-deployment).
 
 The optional connected-app preview bridge requires HTTP and a fixed port. It supports IPv4/IPv6 loopback and wildcard listeners while keeping bridge requests on loopback. HTTPS and remote-only listener settings fail explicitly. Hosted connections use a separate runtime binding.
 
