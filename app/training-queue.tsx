@@ -1,5 +1,5 @@
 'use client';
-import { useId, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import useTablePagination from './use-table-pagination';
 import { CountBars, QueueTimeline } from './analytics-charts';
 import TrainingCoverage from './training-queue-coverage';
@@ -41,12 +41,19 @@ export default function TrainingQueue({ queue }: { queue: CharacterQueueAnalytic
   const [filter, setFilter] = useState<Filter>('all'), [date, setDate] = useState(''), [query, setQuery] = useState(''), [page, setPage] = useState(0);
   const id = useId(), schedule = queue.schedule, asOf = Date.parse(schedule.asOf);
   const counts = { elapsed: schedule.elapsedEntries, next24h: schedule.next24hEntries, days2to7: schedule.days2To7Entries, days8to30: schedule.days8To30Entries, later: schedule.laterEntries, missing: schedule.missingFinishEntries };
-  const matching = queue.entries.filter(row => {
-    const bucket = bucketFor(row, asOf);
-    if (filter === 'next30d' ? !['next24h', 'days2to7', 'days8to30'].includes(bucket) : filter !== 'all' && filter !== bucket) return false;
-    if (date && (row.finishAt === null || new Date(row.finishAt).toISOString().slice(0, 10) !== date)) return false;
-    return (row.name + ' ' + row.typeId).toLowerCase().includes(query.trim().toLowerCase());
-  });
+  const needle = query.trim().toLowerCase();
+  const matching = useMemo(() => {
+    if (filter === 'all' && !date && !needle) return queue.entries;
+    return queue.entries.filter(row => {
+      if (filter !== 'all') {
+        const bucket = bucketFor(row, asOf);
+        if (filter === 'next30d' ? !['next24h', 'days2to7', 'days8to30'].includes(bucket) : filter !== bucket) return false;
+      }
+      if (date && (row.finishAt === null || new Date(row.finishAt).toISOString().slice(0, 10) !== date)) return false;
+      return !needle || (row.name + ' ' + row.typeId).toLowerCase().includes(needle);
+    });
+  }, [queue.entries, filter, asOf, date, needle]);
+  const coverage = useMemo(() => <TrainingCoverage entries={queue.entries} asOf={schedule.asOf}/>, [queue.entries, schedule.asOf]);
   const currentPage = Math.min(page, Math.max(0, Math.ceil(matching.length / 100) - 1)), offset = currentPage * 100;
   const { table, shown, previous, next } = useTablePagination(matching, offset, value => setPage(value / 100));
   const selectDay = (next: string) => { setDate(next); setFilter('next30d'); setQuery(''); setPage(0); };
@@ -56,7 +63,7 @@ export default function TrainingQueue({ queue }: { queue: CharacterQueueAnalytic
     <CountBars title="Reported queue schedule · all returned entries" unit="entries" rows={(Object.keys(bucketLabels) as Bucket[]).map(key => ({ label: bucketLabels[key], value: counts[key] }))}/>
     <p className="overview-hint">The six groups are disjoint: elapsed includes the assessment instant; each future group includes its upper boundary. Missing finish dates stay separate. Counts describe returned entries only.</p>
     <TrainingFinishChart schedule={schedule} selectDay={selectDay}/>
-    <TrainingCoverage entries={queue.entries} asOf={schedule.asOf}/>
+    {coverage}
     <h4>Inspect reported queue entries</h4><p className="overview-hint">Filters change only this timeline and table. Summary counts and the daily chart above always cover the full returned queue. Filtering makes no new request.</p>
     <div className="overview-controls"><div><label htmlFor={id + '-bucket'}>Schedule group</label><select id={id + '-bucket'} value={filter} onChange={event => { setFilter(event.target.value as Filter); setDate(''); setPage(0); }}><option value="all">All returned entries</option><option value="next30d">Future finishes within 30 days</option>{(Object.keys(bucketLabels) as Bucket[]).map(key => <option key={key} value={key}>{bucketLabels[key]}</option>)}</select></div>
       <div><label htmlFor={id + '-date'}>Date from the 30-day chart</label><select id={id + '-date'} value={date} onChange={event => { if (event.target.value) selectDay(event.target.value); else { setDate(''); setPage(0); } }}><option value="">Any date in the selected group</option>{schedule.daily.map(row => <option key={row.date} value={row.date}>{row.date} UTC · {row.entries} entries</option>)}</select></div>

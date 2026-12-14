@@ -6,8 +6,8 @@ settings:
 
 overrides:
   miniflare>sharp: 0.35.5
-  ws@>=8 <9: 8.23.0
-  undici@>=7 <8: 7.30.1
+  ws@>=8 <9: 8.23.1
+  undici@>=7 <8: 7.30.5
   js-yaml@>=4 <5: 4.3.2
   '@babel/core@>=7 <8': 7.29.7
   brace-expansion@>=1 <2: 1.1.21
@@ -4312,8 +4312,8 @@ packages:
   undici-types@6.21.0:
     resolution: {integrity: sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==}
 
-  undici@7.30.1:
-    resolution: {integrity: sha512-03KrMbjIFDWQR5RNPrSw3bd1r12JpyFQl9/yxjUbJtqkjmllqC5lFjZh6ujeuJCKr8EOQvRW872Oy/az+nLYxg==}
+  undici@7.30.5:
+    resolution: {integrity: sha512-i3Q7zyqV+qOwVSWUtILr0mXTQt0oUevFobbyCKiQ2MZKgYufbel4+RtdTcfvFt89g0kIaLkTzuYsNZNrUNnwHA==}
     engines: {node: '>=20.18.1'}
 
   unenv@2.0.0-rc.24:
@@ -4513,8 +4513,8 @@ packages:
       '@cloudflare/workers-types':
         optional: true
 
-  ws@8.23.0:
-    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
+  ws@8.23.1:
+    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -4709,7 +4709,7 @@ snapshots:
       unenv: 2.0.0-rc.24
       vite: 8.4.1(@types/node@22.19.19)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(tsx@4.22.1)
       wrangler: 4.100.0(@cloudflare/workers-types@4.20260611.1)(@types/node@22.19.19)
-      ws: 8.23.0
+      ws: 8.23.1
     transitivePeerDependencies:
       - '@types/node'
       - bufferutil
@@ -7772,9 +7772,9 @@ snapshots:
     dependencies:
       '@cspotcode/source-map-support': 0.8.1
       sharp: 0.35.5(@types/node@22.19.19)
-      undici: 7.30.1
+      undici: 7.30.5
       workerd: 1.20260611.1
-      ws: 8.23.0
+      ws: 8.23.1
       youch: 4.1.0-beta.10
     transitivePeerDependencies:
       - '@types/node'
@@ -8569,7 +8569,7 @@ snapshots:
 
   undici-types@6.21.0: {}
 
-  undici@7.30.1: {}
+  undici@7.30.5: {}
 
   unenv@2.0.0-rc.24:
     dependencies:
@@ -8838,7 +8838,7 @@ snapshots:
       - bufferutil
       - utf-8-validate
 
-  ws@8.23.0: {}
+  ws@8.23.1: {}
 
   yallist@3.1.1: {}
 

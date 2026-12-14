@@ -17,20 +17,66 @@ export default function InventoryAnalyticsPanel({ characters, openConnections }:
   const [generation, setGeneration] = useState(0);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
-  function clear() { setGeneration(value => value + 1); request.current?.abort(); request.current = null; setResult(null); setReference(null); setBusy(false); setError(''); setSignedOut(false); }
+  const [failedPage, setFailedPage] = useState<number | null>(null);
+  const retryPrices = reference?.prices.status === 'error' || reference?.prices.status === 'unavailable';
+  const retryPage = result && (result.status === 'unavailable' || result.status === 'error' ||
+    (result.status !== 'needs_permission' && retryPrices)) ? result.coverage.page : failedPage;
+  const retryLaterPage = retryPage !== null && retryPage > 1;
+
+  function clear() {
+    setGeneration(value => value + 1);
+    request.current?.abort();
+    request.current = null;
+    setResult(null);
+    setReference(null);
+    setBusy(false);
+    setError('');
+    setSignedOut(false);
+    setFailedPage(null);
+  }
   async function load(page = 1) {
-    clear(); const controller = new AbortController(); request.current = controller; setBusy(true);
-    try { if (includeReference) { const value = await inventoryReferenceRequest({ characterId, entity, page }, controller.signal); if (request.current === controller && !controller.signal.aborted) { setResult(value.inventory); setReference(value); } } else { const value = await inventoryAnalyticsRequest({ characterId, entity, page }, controller.signal); if (request.current === controller && !controller.signal.aborted) setResult(value); } }
-    catch (failure) { if (request.current !== controller || controller.signal.aborted) return; setError((failure as Error).message); setSignedOut(failure instanceof ConnectionResponseError && failure.status === 401); }
-    finally { if (request.current === controller) setBusy(false); }
+    clear();
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    try {
+      const selection = { characterId, entity, page };
+      if (includeReference) {
+        const value = await inventoryReferenceRequest(selection, controller.signal);
+        if (request.current !== controller || controller.signal.aborted) return;
+        setResult(value.inventory);
+        setReference(value);
+      } else {
+        const value = await inventoryAnalyticsRequest(selection, controller.signal);
+        if (request.current === controller && !controller.signal.aborted) setResult(value);
+      }
+    } catch (failure) {
+      if (request.current !== controller || controller.signal.aborted) return;
+      const status = failure instanceof ConnectionResponseError ? failure.status : 0;
+      setError((failure as Error).message);
+      setSignedOut(status === 401);
+      if (!status || status === 408 || status === 429 || status >= 500) setFailedPage(page);
+    } finally {
+      if (request.current === controller) setBusy(false);
+    }
   }
   if (!characters.length) return <section className="panel"><h2>Inventory</h2><p>Connect a character to explore its returned asset records by category, group, type and reported location.</p><button className="button secondary" onClick={openConnections}>Set up a connection</button></section>;
   const topGroups = [...(result?.groups ?? [])].sort((a, b) => b.records - a.records || a.name.localeCompare(b.name)).slice(0, 12);
   const topLocations = [...(result?.locations ?? [])].sort((a, b) => b.records - a.records || a.locationId - b.locationId).slice(0, 12);
   return <section aria-labelledby="inventory-heading"><div className="overview-heading"><div><p className="eyebrow">ASSET COMPOSITION · READ ONLY</p><h2 id="inventory-heading">Inventory</h2></div><button className="small" onClick={openConnections}>Manage connections</button></div>
-    <div className="overview-controls"><div><label htmlFor="inventory-character">Character</label><select id="inventory-character" value={characterId} onChange={event => { clear(); setCharacterId(Number(event.target.value)); }}>{characters.map(character => <option key={character.characterId} value={character.characterId}>{character.name}</option>)}</select></div><div><label htmlFor="inventory-entity">Asset owner</label><select id="inventory-entity" value={entity} onChange={event => { clear(); setEntity(event.target.value as 'character' | 'corporation'); }}><option value="character">Selected character</option><option value="corporation">Character’s corporation</option></select></div><div><label className="check" htmlFor="inventory-reference-enabled"><input id="inventory-reference-enabled" type="checkbox" checked={includeReference} onChange={event => { clear(); setIncludeReference(event.target.checked); }}/>Include public average-price reference</label></div><button className="button secondary" disabled={busy} onClick={() => void load()}>{busy ? 'Loading inventory…' : includeReference ? result ? 'Refresh first asset page with reference' : 'Load inventory with reference' : result ? 'Refresh first asset page' : 'Load inventory'}</button>{busy && <button className="small" onClick={clear}>Cancel</button>}</div>
+    <div className="overview-controls"><div><label htmlFor="inventory-character">Character</label><select id="inventory-character" value={characterId} onChange={event => { clear(); setCharacterId(Number(event.target.value)); }}>{characters.map(character => <option key={character.characterId} value={character.characterId}>{character.name}</option>)}</select></div><div><label htmlFor="inventory-entity">Asset owner</label><select id="inventory-entity" value={entity} onChange={event => { clear(); setEntity(event.target.value as 'character' | 'corporation'); }}><option value="character">Selected character</option><option value="corporation">Character’s corporation</option></select></div><div><label className="check" htmlFor="inventory-reference-enabled"><input id="inventory-reference-enabled" type="checkbox" checked={includeReference} onChange={event => { clear(); setIncludeReference(event.target.checked); }}/>Include public average-price reference</label></div>
+      <button className="button secondary" disabled={busy} onClick={() => void load()}>
+        {busy ? 'Loading inventory…' : includeReference
+          ? result || retryLaterPage ? 'Refresh first asset page with reference' : 'Load inventory with reference'
+          : result || retryLaterPage ? 'Refresh first asset page' : 'Load inventory'}
+      </button>
+      {retryLaterPage && <button className="small" disabled={busy} onClick={() => void load(retryPage)}>
+        {`Retry asset page ${retryPage}`}
+      </button>}
+      {busy && <button className="small" onClick={clear}>Cancel</button>}
+    </div>
     <p className="overview-hint">One asset page for one owner. Charts count returned asset records: one record may represent a stack or a single item. Quantities are shown per type only. The optional public average-price reference is loaded only when selected. Neither view establishes net worth, available sale proceeds, volume or a complete storage hierarchy.</p>
-    {error && <div className="alert" role="alert">{error}{signedOut && <p><a href="/signin-with-chatgpt?return_to=%2F" target="_top">Sign in with ChatGPT</a></p>}</div>}<p className="overview-state" role="status">{busy ? includeReference ? 'Reading the selected asset page and public price reference…' : 'Reading the selected asset page…' : result ? result.message : 'Choose an asset owner, then load inventory.'}</p>
+    {error && <div className="alert" role="alert">{error}{signedOut && <p><a href="/signin-with-chatgpt?return_to=%2F" target="_top">Sign in with ChatGPT</a></p>}</div>}<p className="overview-state" role="status">{busy ? includeReference ? 'Reading the selected asset page and public price reference…' : 'Reading the selected asset page…' : result ? result.message : error ? '' : 'Choose an asset owner, then load inventory.'}</p>
     {result && <><div className="overview-coverage"><strong>{result.entity === 'corporation' ? `Corporation ${result.corporationId ?? 'unavailable'}` : 'Selected character assets'}</strong><span>Page {result.coverage.page} of {result.coverage.pages ?? 'unknown'} · {result.summary === null ? 'Unknown returned record count' : `${result.coverage.records} records`}</span><span>{result.coverage.kind.replaceAll('_', ' ')}</span></div>
       {reference && <InventoryReferencePanel key={result.characterId + ":" + result.entity + ":" + result.coverage.page + ":" + result.generatedAt + ":" + generation} result={reference}/>}
       {result.summary ? <><article className="overview-card analytics-section"><h3>Returned asset page</h3><dl className="overview-metrics"><div><dt>Asset records</dt><dd>{result.summary.records.toLocaleString()}</dd></div><div><dt>Distinct item types</dt><dd>{result.summary.types.toLocaleString()}</dd></div><div><dt>Reported location entries</dt><dd>{result.summary.locations.toLocaleString()}</dd></div><div><dt>Singleton records</dt><dd>{result.summary.singletonRecords.toLocaleString()}</dd></div><div><dt>Records with unmapped public types</dt><dd>{result.summary.unmappedTypeRecords.toLocaleString()}</dd></div></dl><p className="overview-hint">Blueprint-copy records: {result.summary.blueprintCopyRecords}. ESI omits false copy flags; not a copy does not prove an original blueprint. {result.summary.blueprintCopyUnknownRecords > 0 && <>Copy status remains unknown for {result.summary.blueprintCopyUnknownRecords} records.</>}</p></article>
