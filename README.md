@@ -68,7 +68,7 @@ On x64 Windows, the local Cloudflare Worker also requires the Microsoft Visual C
 
 ### Preview the dashboard
 
-From the project directory, use Node.js **22.13.0 or newer** and **pnpm 11.25.0**. Install the locked dependencies, including build dependencies, and start the development server.
+From the project directory, use Node.js **24.22.3** and **pnpm 11.25.0**. The project accepts Node 22.x starting at 22.13.0, or Node 24 and later. A pinned lint dependency excludes Node 23. Install the locked dependencies, including build dependencies, and start the development server.
 
 ```sh
 pnpm install --frozen-lockfile

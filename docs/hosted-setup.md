@@ -8,7 +8,7 @@ Use this guide if you prefer text or your browser blocks the offline wizard. The
 
 You need an EVE account and a ChatGPT account with [Sites access](https://help.openai.com/en/articles/20001339-creating-and-using-chatgpt-sites) and [permission to create a plugin](https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites). Check both in the workspace you intend to use. Account limits and administrator policies apply. Workspace administrators may have access even when the audience is private.
 
-1. Extract **OptiEVE-Hosted.zip**. Open **START-HERE.html** in a browser for guided setup or continue here.
+1. If you downloaded **OptiEVE-Hosted.zip**, extract it and find **OptiEVE-Source.zip** beside **START-HERE.html**. If you downloaded Source directly, keep your original ZIP for the next step. For guided setup, open **START-HERE.html** in Hosted or **docs/hosted-setup.html** in Source.
 2. Open [ChatGPT](https://chatgpt.com/) and start a new chat with **@Sites**. Attach only **OptiEVE-Source.zip**. The identical standalone Source download also works. Never upload an existing Site export, Windows Data folder, saved settings or a database.
 3. Copy the following request into that chat. If ZIP attachments are unavailable, extract the Source ZIP into a new folder. Open the folder in Codex with Sites access and replace “the attached OptiEVE-Source.zip” with “the open source folder” in the request.
 

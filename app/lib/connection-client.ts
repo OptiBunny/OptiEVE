@@ -277,6 +277,12 @@ export async function connectionRequest(path: 'status' | 'config' | 'connect' | 
         ? value.error : `The request could not be completed. ${guidance}`;
       throw new ConnectionResponseError(message, response.status);
     }
+    // A successful HTTP exchange alone cannot confirm a settings change or erasure.
+    const confirmation = path === 'config' ? 'configured' : path === 'disconnect' ? 'disconnected' : null;
+    if (confirmation && (!record(value) || !Object.hasOwn(value, confirmation) ||
+        value[confirmation] !== true || Object.hasOwn(value, 'error'))) {
+      throw new ConnectionResponseError(`The connection service did not confirm the change. ${guidance}`);
+    }
     return value;
   }
   try {

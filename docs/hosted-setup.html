@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-M6vTc0zaENiz2mavQY13mQ4AsrkOOD3sYjto6LFNDxg='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-DOl+Eqdx7cAcJdWbaWtk/YRQcVHZVxxwzB0IM5lO8RY='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Connect OptiEVE to ChatGPT</title>
 <style>
@@ -71,7 +71,7 @@ footer{font-size:.92rem;margin:1.4rem 0}
 <div class="count">Step 1 of 4</div><h2 tabindex="-1" id="title1">Create your private Site</h2>
 <ol>
 <li>Open <a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">ChatGPT</a> in the account that will own OptiEVE. Start a new chat with <strong>@Sites</strong>.</li>
-<li>Attach the unopened <strong>OptiEVE-Source.zip</strong> beside this guide. Keep the Hosted ZIP and any personal files out of the chat.</li>
+<li>Attach only <strong>OptiEVE-Source.zip</strong>. In the extracted Hosted folder, it’s beside this guide. If you opened the guide from Source, use your original Source ZIP. Keep personal files out of the chat.</li>
 <li>Paste the request below. Review the preview and the audience. Approve publishing only to your private Site. Keep the plugin card for step 4.</li>
 </ol>
 <div class="row"><label for="prompt">Setup request</label><button data-copy="prompt">Copy request</button></div>
@@ -159,7 +159,9 @@ function resetNotice() {
   byId('feedback').textContent = '';
 }
 function show(step) {
-  resetNotice();
+  const invalid = update();
+  const checkAddress = step > 2 && invalid;
+  if (checkAddress) step = 2;
   current = step;
   for (const button of steps) {
     const n = Number(button.dataset.step);
@@ -169,7 +171,7 @@ function show(step) {
   }
   byId('back').disabled = step === 1;
   byId('next').textContent = step === steps.length ? 'Start over' : 'Next';
-  byId('title' + step).focus();
+  byId(checkAddress ? 'origin' : 'title' + step).focus();
 }
 function parseOrigin(raw) {
   const value = raw.trim();
@@ -188,10 +190,12 @@ function update() {
   byId('site').value = site;
   byId('callback').value = site ? site + '/eve/callback' : '';
   for (const button of copies) button.disabled = !byId(button.dataset.copy).value;
-  byId('origin').setAttribute('aria-invalid', String(Boolean(raw && !site)));
-  byId('hint').classList.toggle('bad', Boolean(raw && !site));
+  const invalid = Boolean(raw && !site);
+  byId('origin').setAttribute('aria-invalid', String(invalid));
+  byId('hint').classList.toggle('bad', invalid);
   byId('hint').textContent = site ? 'Format accepted. Compare both values with your dashboard.' :
     raw ? 'Enter only https:// and your full chatgpt.site hostname, or clear this field to use your dashboard addresses.' : 'For a custom domain, leave this field empty and use the website and callback shown in your dashboard.';
+  return invalid;
 }
 async function copy(id) {
   resetNotice();
@@ -215,11 +219,7 @@ byId('back').addEventListener('click', () => show(Math.max(1, current - 1)));
 byId('next').addEventListener('click', () => {
   if (current === steps.length) {
     byId('origin').value = '';
-    update();
     show(1);
-  } else if (current === 2 && byId('origin').value && !parseOrigin(byId('origin').value)) {
-    update();
-    byId('origin').focus();
   } else show(current + 1);
 });
 byId('origin').addEventListener('input', update);

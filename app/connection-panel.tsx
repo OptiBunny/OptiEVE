@@ -44,11 +44,10 @@ function SetupCopyControls({status, scopes, statusLoading}: {status: ConnectionS
 
 type DesktopSignIn = { start: (url:string)=>Promise<void>; cancel: ()=>Promise<void> };
 const emptyWorkspace = { characters: [] };
-const subscribeToPreview = () => () => {};
+// Server-rendered links work immediately. The workspace needs its event handlers.
+const subscribeToReadiness = () => () => {};
 
 export function LocalPreview({signedIn}:{signedIn:boolean}) {
- const ready = useSyncExternalStore(subscribeToPreview, () => true, () => false);
- if (signedIn && !ready) return <main className="shell"><p className="notice" role="status">Loading the local dashboard…</p></main>;
  return <ConnectionPanel key={signedIn ? 'preview' : 'welcome'} preview={signedIn ? 'signed-in' : 'signed-out'} />;
 }
 
@@ -56,7 +55,9 @@ type ConnectionPanelProps = { desktop?: DesktopSignIn; preview?: never } |
  { desktop?: never; preview: 'signed-in' | 'signed-out' };
 
 export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={}){
+ const interactive = useSyncExternalStore(subscribeToReadiness, () => true, () => false);
  const [waiting,setWaiting]=useState(false);
+ const [cancelling,setCancelling]=useState(false);
  const cancelSignInButton=useRef<HTMLButtonElement|null>(null);
  const startSignInButton=useRef<HTMLButtonElement|null>(null);
  const restoreSignIn=useRef(false);
@@ -80,7 +81,9 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
   }
  },[waiting]);
  async function cancelSignIn(){
-  if(!waiting||!desktop)return;
+  if(!waiting||!desktop||cancelling)return;
+  setCancelling(true);
+  setError('');
   try{
    await desktop.cancel();
    restoreSignIn.current=true;
@@ -88,6 +91,7 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
    setBusy(false);
    setNotice('Sign-in cancelled. You can try again when ready.');
   }catch{setError('Could not cancel sign-in. If you already authorized, wait for the connection result.');}
+  finally{setCancelling(false);}
  }
  const focusRevision=useRef<number|null>(null);
  function focusWorkspace(){
@@ -238,10 +242,11 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
    </div>
   </section>
   {waiting&&desktop&&<div className="notice">
-   <span role="status" id="browser-step">Finish EVE sign-in in your browser, then return here.</span>{' '}
-   <button ref={cancelSignInButton} type="button" className="small" aria-describedby="browser-step" onClick={()=>void cancelSignIn()}>Cancel sign-in</button>
+   <span role="status" id="browser-step">{cancelling?'Cancelling sign-in…':'Finish EVE sign-in in your browser, then return here.'}</span>{' '}
+   <button ref={cancelSignInButton} type="button" className="small" aria-disabled={cancelling} aria-describedby="browser-step" onClick={()=>void cancelSignIn()}>Cancel sign-in</button>
   </div>}
-  {preview!=='signed-out'&&<>
+  {preview!=='signed-out'&&!interactive&&<p className="notice" role="status">Loading the dashboard…</p>}
+  {preview!=='signed-out'&&interactive&&<>
   <button type="button" className="workspace-skip" onClick={focusWorkspace}>Skip to workspace content</button>
   <WorkspaceNavigation current={tab} select={selectTab}/>
   <div ref={workspaceContent} className="workspace-content" role="region" aria-label="Workspace content" tabIndex={-1}>
