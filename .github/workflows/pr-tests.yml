@@ -47,7 +47,7 @@ jobs:
           const recipe = read('app/data/manufacturing-catalog.json').recipes.find(row => row.blueprintTypeId === 967);
           assert.equal(recipe.products[0].typeId, 672);
           assert.equal(recipe.materials[0].typeId, 34);
-          assert.equal(recipe.materials[0].quantity * 2, 5556);
+          assert.equal(recipe.materials[0].quantity * 2, 5557);
           JS
       - name: Prepare the pinned package manager
         working-directory: ${{ runner.temp }}
