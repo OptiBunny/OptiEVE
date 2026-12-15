@@ -1,4 +1,4 @@
-@import "tailwindcss";
+@import "tailwindcss" source(".");
 .hero-actions{display:flex;flex-wrap:wrap;gap:12px;align-items:stretch;margin-top:16px}
 .hero-actions .primary{width:auto;margin:0}
 .hero-actions .primary:focus-visible,.notice .small:focus-visible{outline:3px solid #fff;outline-offset:3px}

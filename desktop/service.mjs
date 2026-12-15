@@ -32,11 +32,11 @@ export function createService({ database, tokenKey, capability, browser, navigat
     const flow = { url: pending };
     pending = undefined;
     active = flow;
-    const failed = () => {
+    const failed = reason => {
       if (active !== flow) return;
       active = undefined;
       void revoke(flow.url).catch(() => {});
-      navigate('/?eve=failed');
+      navigate(reason === 'expired' ? '/?eve=failed&reason=expired' : '/?eve=failed');
     };
     try {
       flow.cancel = await beginSignIn(flow.url, browser, async received => {
@@ -49,7 +49,7 @@ export function createService({ database, tokenKey, capability, browser, navigat
           active = undefined;
           navigate(destination);
         }
-      }, failed);
+      }, failed, () => failed('expired'));
       if (active !== flow) flow.cancel();
       return Response.json({ started: true });
     } catch {

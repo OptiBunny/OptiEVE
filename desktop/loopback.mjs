@@ -47,7 +47,7 @@ function readCallback(request, state) {
   }
 }
 
-export async function beginSignIn(url, openExternal, complete, onFailure) {
+export async function beginSignIn(url, openExternal, complete, onFailure, onExpired = onFailure) {
   const state = signInState(url);
   if (!state) throw new Error('Invalid EVE sign-in request.');
   let active = true;
@@ -86,10 +86,10 @@ export async function beginSignIn(url, openExternal, complete, onFailure) {
     stop();
     server.closeAllConnections();
   }
-  function fail() {
+  function fail(notify) {
     if (!active) return;
     cancel();
-    onFailure();
+    notify();
   }
   async function deliver(result) {
     try { await opening; } catch { return; } // Launch errors are reported by beginSignIn.
@@ -100,13 +100,15 @@ export async function beginSignIn(url, openExternal, complete, onFailure) {
   try {
     server.listen({ host: callback.hostname, port: Number(callback.port), exclusive: true });
     await once(server, 'listening');
-    server.on('error', fail);
+    server.on('error', () => fail(onFailure));
+    // The shared service has already created the ten-minute sign-in state.
+    // Waiting for the default browser must not extend the listener lifetime.
+    deadline = setTimeout(() => fail(onExpired), 600000);
     opening = Promise.race([
       openExternal(url),
       new Promise((_, reject) => { launchTimeout = setTimeout(reject, 30000); }),
     ]);
     await opening;
-    if (active) deadline = setTimeout(fail, 600000);
     return cancel;
   } catch {
     cancel();
