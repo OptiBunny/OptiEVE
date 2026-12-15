@@ -47,7 +47,9 @@ Close OptiEVE and back up the entire profile before updating. Portable keeps it 
 - **Portable** updates go in a new, empty folder on the same PC and Windows account. If the old copy already has a `Data` folder, copy that entire folder beside the new `OptiEVE.exe` before first launch. Verify the new build before discarding the old one. Each copy keeps its own history. Disconnecting in one leaves the other intact.
 - **Earlier ZIP builds** used the Windows profile. If the old build has no `Data` folder, start fresh and sign in again. Leave the old Windows profile in place. Setup may still use it.
 
-If Setup stops, close any running copy, check free space and verify your download. Setup preserves unfamiliar files and refuses to replace a different folder layout. Use a fresh portable folder if needed. A saved program folder alone cannot restore your data.
+Some NVIDIA drivers create an empty `NVIDIA Corporation\umdlogs` folder inside the installed app when it opens. Setup accepts this exact empty pair of folders and removes them when you uninstall. If an earlier installer stopped after you opened the app, close OptiEVE and use the corrected Setup for the same app build.
+
+If Setup stops, close any running copy, check free space and verify your download. Setup preserves unfamiliar files, including driver logs, and refuses other changes to the folder layout. Use a fresh portable folder if needed. A saved program folder alone cannot restore your data.
 
 ### Build the Windows package
 
