@@ -155,16 +155,30 @@ internal sealed class Install
         return "OptiEVE Desktop 1\n" + package + "\n" + tree + "\n" + link + "\n";
     }
 
-    // The local stamp never supplies names to open, move or remove. Only the
-    // current embedded archive can specify managed names. Unexpected files,
-    // a changed layout, a busy application or modified content stop the update.
-    private static string[] Inspect(string directory, IEnumerable<string> names)
+    // On Windows a graphics driver can create this empty pair in the app's
+    // working directory on first launch. Never accept files from the driver.
+    private const string DriverRoot = "NVIDIA Corporation";
+    private const string DriverLogs = DriverRoot + "/umdlogs";
+
+    // The stamp supplies no paths. The archive defines every program file.
+    // Keep staging strict and require the same layout on both inspections.
+    private static string[] Inspect(string directory, IEnumerable<string> names, bool driverFolders = false)
     {
         var files = new HashSet<string>(names, StringComparer.Ordinal);
         var dirs = Folders(names);
+        if (driverFolders)
+        {
+            dirs.Add(DriverRoot);
+            dirs.Add(DriverLogs);
+        }
         files.Add(Receipt);
         Inventory(directory, "", files, dirs);
         Require(files.Count == 0 && dirs.Count == 0);
+        if (driverFolders)
+        {
+            Require(File.GetAttributes(PathFor(directory, DriverRoot)) == FileAttributes.Directory);
+            Require(File.GetAttributes(PathFor(directory, DriverLogs)) == FileAttributes.Directory);
+        }
         var marker = new FileInfo(Path.Combine(directory, Receipt));
         Require(marker.Length <= 240);
         var fields = File.ReadAllText(marker.FullName).Split('\n');
@@ -257,7 +271,9 @@ internal sealed class Install
             Directory.CreateDirectory(parent);
             CheckDirectory(parent);
             Require(Directory.Exists(Destination) == updating && !File.Exists(Destination));
-            var previous = updating ? Inspect(Destination, names) : null;
+            if (updating) CheckDirectory(Destination);
+            bool driverFolders = updating && Directory.Exists(PathFor(Destination, DriverRoot));
+            var previous = updating ? Inspect(Destination, names, driverFolders) : null;
             bool sameBuild = previous != null && previous[1] == sha256;
             Require(!remove || sameBuild);
             bool extract = !sameBuild;
@@ -313,7 +329,7 @@ internal sealed class Install
                     var stamp = Path.Combine(Destination, Receipt);
                     files.Add(Receipt, FileHash(stamp));
                     // A change during validation must stop removal before it begins.
-                    Require(previous.SequenceEqual(Inspect(Destination, names)));
+                    Require(previous.SequenceEqual(Inspect(Destination, names, driverFolders)));
                     // Windows can rename a folder that contains read-only files
                     // and then refuse to delete those files. Check the entire
                     // set, including the receipt, before moving anything.
@@ -325,7 +341,21 @@ internal sealed class Install
                         using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None)) { }
                     }
                     Directory.Move(Destination, stage);
-                    try { ClearKnown(stage, files, deleteFile); }
+                    try
+                    {
+                        if (driverFolders)
+                        {
+                            // Never delete driver files. Stop before removing any
+                            // program file if either folder gained content.
+                            foreach (var name in new[] { DriverLogs, DriverRoot })
+                            {
+                                var path = PathFor(stage, name);
+                                CheckDirectory(path);
+                                Directory.Delete(path, false);
+                            }
+                        }
+                        ClearKnown(stage, files, deleteFile);
+                    }
                     catch (Exception)
                     {
                         // A file may already be gone. Never restore an incomplete
@@ -383,7 +413,7 @@ internal sealed class Install
                             }
                             try
                             {
-                                Require(previous.SequenceEqual(Inspect(Destination, names)));
+                                Require(previous.SequenceEqual(Inspect(Destination, names, driverFolders)));
                                 File.Replace(change, marker, null);
                             }
                             finally { if (File.Exists(change)) File.Delete(change); }
@@ -396,7 +426,7 @@ internal sealed class Install
                     progress(95);
                     if (updating)
                     {
-                        Require(previous.SequenceEqual(Inspect(Destination, names)));
+                        Require(previous.SequenceEqual(Inspect(Destination, names, driverFolders)));
                         result.Backup = Path.Combine(parent, "OptiEVE.previous." + Guid.NewGuid().ToString("N").Substring(0, 10));
                         Directory.Move(Destination, result.Backup);
                     }
