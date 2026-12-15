@@ -1,0 +1,72 @@
+name: Product checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: OptiEVE PR tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Verify the pull request tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const read = path => JSON.parse(readFileSync(path, 'utf8'));
+          const manifest = read('package.json');
+          assert.equal(manifest.packageManager, 'pnpm@11.25.0');
+          assert.deepEqual(Object.keys(manifest.scripts).sort(), ['build', 'dev', 'install:ci', 'start']);
+          assert.deepEqual(read('.openai/hosting.json'), { d1: 'DB', r2: null, capabilities: ['mcp'] });
+          const files = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean);
+          assert.deepEqual(files.filter(path => path.startsWith('.github/')), ['.github/workflows/pr-tests.yml']);
+          const product = files.filter(path => !['.gitattributes', '.github/workflows/pr-tests.yml'].includes(path));
+          const archive = execFileSync('git', ['archive', '--format=tar', 'HEAD'], { maxBuffer: 128 * 1024 * 1024 });
+          const unpacked = execFileSync('tar', ['-tf', '-'], { input: archive, encoding: 'utf8' });
+          assert.deepEqual(unpacked.trimEnd().split(/\r?\n/).filter(path => !path.endsWith('/')).sort(), product.sort());
+          const recipe = read('app/data/manufacturing-catalog.json').recipes.find(row => row.blueprintTypeId === 967);
+          assert.equal(recipe.products[0].typeId, 672);
+          assert.equal(recipe.materials[0].typeId, 34);
+          assert.equal(recipe.materials[0].quantity * 2, 5556);
+          JS
+      - name: Prepare the pinned package manager
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsS --retry 2 -o pnpm.tgz https://registry.npmjs.org/pnpm/-/pnpm-11.25.0.tgz
+          echo '5cde925b4f075f725eb71fbae18a42ffe784524789f19b61c731cb8721ec28aaee160e01a8d5af4fedb2a42cdbf300efe23db356b0d4a17b4d63e11f8ab7c956  pnpm.tgz' | sha512sum -c -
+          mkdir tools
+          tar -xzf pnpm.tgz -C tools
+          chmod +x tools/package/bin/pnpm.mjs
+          ln -s package/bin/pnpm.mjs tools/pnpm
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Install frozen dependencies
+        run: |
+          test "$(pnpm --version)" = 11.25.0
+          pnpm install --frozen-lockfile
+      - name: Type-check and build the Worker
+        run: |
+          pnpm exec tsc --noEmit --incremental false
+          pnpm build
+          test -s dist/server/index.js
+          test -s dist/server/wrangler.json
+          git diff --exit-code HEAD --stat
