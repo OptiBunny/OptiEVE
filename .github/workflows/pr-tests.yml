@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   verify:
-    name: OptiEVE PR diagnostics
+    name: OptiEVE PR tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -49,3 +49,25 @@ jobs:
           assert.equal(recipe.materials[0].typeId, 34);
           assert.equal(recipe.materials[0].quantity * 2, 5556);
           JS
+      - name: Prepare the pinned package manager
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsS --retry 2 -o pnpm.tgz https://registry.npmjs.org/pnpm/-/pnpm-11.25.0.tgz
+          echo '5cde925b4f075f725eb71fbae18a42ffe784524789f19b61c731cb8721ec28aaee160e01a8d5af4fedb2a42cdbf300efe23db356b0d4a17b4d63e11f8ab7c956  pnpm.tgz' | sha512sum -c -
+          mkdir tools
+          tar -xzf pnpm.tgz -C tools
+          chmod +x tools/package/bin/pnpm.mjs
+          ln -s package/bin/pnpm.mjs tools/pnpm
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Install frozen dependencies
+        run: |
+          test "$(pnpm --version)" = 11.25.0
+          pnpm install --frozen-lockfile
+      - name: Type-check and build the Worker
+        run: |
+          pnpm exec tsc --noEmit --incremental false
+          pnpm build
+          test -s dist/server/index.js
+          test -s dist/server/wrangler.json
+          git diff --exit-code HEAD --stat
+# Rehearse cancellation on this isolated draft.
