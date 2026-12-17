@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { displayTextPrefix } from './overview-summary';
 import type { ContactsAnalytics, ContactsAnalyticsArgs, ContactsFreshness } from './contacts-analytics-types';
 
 const id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), page = z.number().int().min(1).max(500), count = z.number().int().min(0).max(1000);
@@ -7,7 +8,7 @@ const date = z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.
 const text = z.string().max(2048), status = z.enum(['ready', 'partial', 'needs_permission', 'unavailable', 'error']);
 const types = ['character', 'corporation', 'alliance', 'faction', 'other'] as const;
 const freshness = z.strictObject({ state: z.enum(['fresh', 'stale', 'unknown']), retrievedAt: date.nullable(), cacheExpires: date.nullable(), lastModified: date.nullable() });
-const safeName = z.string().max(256).refine(value => Array.from(value).length <= 128 && !/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(value) && !Array.from(value).some(char => char.length === 1 && /[\ud800-\udfff]/.test(char)));
+const safeName = z.string().max(256).refine(value => displayTextPrefix(value, 128)?.truncated === false);
 const schema = z.strictObject({
   characterId: id, selected: z.strictObject({ page, includeLabels: z.boolean() }), generatedAt: date, status, message: text, scope: z.literal('esi-characters.read_contacts.v1'),
   contacts: z.strictObject({ status, message: text, freshness,

@@ -28,6 +28,8 @@ export type CorporationWorkspace = {
   corporationId?: number;
   generatedAt: string;
   status: 'ready' | 'partial' | 'needs_permission' | 'unavailable' | 'error';
+  /** Manual recovery for an unsuccessful read or a slice that disappeared. */
+  recovery?: 'first_batch' | 'review_access' | 'retry';
   message: string;
   scope: string;
   coverage: 'complete' | 'partial' | 'unknown' | 'unavailable';

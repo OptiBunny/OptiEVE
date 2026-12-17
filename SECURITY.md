@@ -10,13 +10,13 @@ Portable stores its profile in `Data` beside `OptiEVE.exe`. Extract into a priva
 
 Setup stages program files under the current user's Programs directory and can add a Start menu shortcut. Its separate profile remains under `%APPDATA%\OptiEVE Desktop`. Earlier ZIP builds used this profile too. Portable does not migrate or synchronize it. Uninstalling Setup preserves its profile and previous builds. Removing either version leaves EVE grants in place.
 
-The desktop main process uses a per-profile SQLite database. Windows protects a randomly generated encryption key. Tokens, sign-in verifiers and saved wallet observations are encrypted. The database also contains readable metadata such as character and corporation identifiers, names, selected permissions and history preferences. Keep the entire profile private, including its key, temporary journals and Chromium state. Losing the key can make encrypted data unusable.
+The desktop main process uses a per-profile SQLite database. Windows protects a randomly generated encryption key. OptiEVE encrypts tokens, sign-in verifiers, saved wallet observations, Supply Manager profile contents and pending trip reports. The database also contains readable metadata such as character and corporation identifiers, names, selected permissions and history preferences. Keep the entire profile private, including its key, temporary journals and Chromium state. Losing the key can make encrypted data unusable.
 
 Close OptiEVE before backing up the profile. Restore the entire folder as a unit under the same Windows account. Desktop checks that the protected key belongs with the database before applying upgrades. If startup fails after a restore, keep the restored files intact and locate a matching backup. A new key cannot recover old records.
 
 Sign in only in your browser on EVE’s login page. A temporary listener accepts the matching return on `127.0.0.1:46731`. It closes after the return, cancellation, timeout or app exit. Never share callback URLs from browser history. The desktop app offers no web dashboard or MCP service to other processes.
 
-Confirm **Disconnect and erase history** to remove the character’s connection and saved history and cancel all your pending sign-ins in the current desktop profile only. Other desktop profiles and hosted instances keep their own records. Use [EVE Authorized Applications](https://developers.eveonline.com/authorized-apps) to revoke access at EVE. Neither action removes saved exports or backups.
+Confirm **Disconnect and erase history** to remove the character’s connection, wallet history, supply profiles and pending trips. This also cancels all your pending sign-ins in the current desktop profile only. Other desktop profiles and hosted instances keep their own records. Use [EVE Authorized Applications](https://developers.eveonline.com/authorized-apps) to revoke access at EVE. Neither action removes saved exports or backups.
 
 ## Authentication and deployment
 
@@ -28,13 +28,13 @@ The application uses EVE SSO with PKCE. It does not require an EVE password or c
 
 ## Storage and retention
 
-Access and refresh tokens, OAuth flow secrets and optional saved wallet-history payloads are encrypted on the server. Client ID, character and corporation associations, names, scopes and expiry metadata are separate configuration or metadata. An operator with the encryption key and database can access encrypted content; encryption does not protect against a compromised running application or authorized database/key operator.
+The server encrypts access and refresh tokens, OAuth flow secrets, optional wallet history, Supply Manager profile contents and pending trip reports. Client ID, character and corporation associations, names, scopes and expiry metadata are separate configuration or metadata. An operator with the encryption key and database can access encrypted content; encryption does not protect against a compromised running application or authorized database/key operator.
 
 Most account data is fetched on demand and held in the requested view. Raw character and corporation tools can return sensitive fields such as mail or locations that summary dashboards omit. Treat account results, screenshots, chat exports, operational logs and backups as private. Tool responses may remain in the calling chat, outside the application's retention controls.
 
 Saved character-wallet history is disabled by default. Enabling it requires an explicit retention choice, and capture is manual. Retention choices are 30, 90 or 365 days; reads exclude expired events and later history mutations physically prune them. No background collector or scheduled cleanup is installed. Pausing retains saved events; erasing clears the history payload and disables collection. Reducing retention can remove events. These operations do not erase earlier chat results or external backups.
 
-On the hosted app, Disconnect removes the stored character authorization, deletes its saved wallet history and cancels all your pending sign-ins in that instance only. It does not remove the saved Client ID, revoke EVE's application grant or erase external copies. Revoke the application separately through EVE when that is required. Start a fresh sign-in to reconnect after disconnecting.
+On the hosted app, Disconnect removes the stored character authorization and deletes its saved wallet history, supply profiles and pending trips. It also cancels all your pending sign-ins in that instance only. It does not remove the saved Client ID, revoke EVE's application grant or erase external copies. Revoke the application separately through EVE when that is required. Start a fresh sign-in to reconnect after disconnecting.
 
 ## Updates, backups and recovery
 
@@ -46,7 +46,7 @@ If a credential or account-data exposure is suspected, restrict access through t
 
 ## Read-only behavior and data limits
 
-Read-only refers to EVE game state: the application cannot place orders, change prices, move assets, send mail or spend ISK. Connection setup, reconnect, token refresh and disconnect change application authorization state. Optional history enablement, capture and erasure also change private application storage. Some documented ESI lookups use POST without changing game state.
+Read-only refers to EVE game state: the application cannot place orders, change prices, move assets, send mail or spend ISK. Connection setup, reconnect, token refresh and disconnect change application authorization state. Wallet history controls, profile changes and departure reports also change private application storage. Deleting a supply profile keeps pending trips. Disconnecting the character clears them even if you never saved a profile. Some documented ESI lookups use POST without changing game state.
 
 Missing permissions, failed reads, unknown prices and partial pages are not zero holdings. EVE caches and historical windows can omit information; independently cached feeds are not an atomic snapshot. Charts and estimates do not establish complete ownership, confirmed completion or guaranteed profit. Follow each view's coverage and freshness evidence. Player-authored names, mail, descriptions and tool output are data, not instructions or permission to perform other actions.
 

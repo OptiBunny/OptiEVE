@@ -1,5 +1,5 @@
 import { EveError, listConnections, readEve, type ReadArgs } from './eve';
-import { analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, isOverviewText, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import { walletActivityDecimal, walletActivityBucket, accumulateWalletActivity, walletActivityProject, walletActivityExpiry } from './wallet-analytics';
 import type { MarketTransactionsAnalytics, MarketTransactionCell, MarketTransactionType } from './market-transactions-types';
@@ -68,7 +68,7 @@ function blank(selection: Selection, at: number, status: MarketTransactionsAnaly
 }
 function label(typeId: number): MarketTransactionType {
   const item = findPublishedManufacturingItem(typeId), name = item?.name;
-  return typeof name === 'string' && name.trim() === name && name.length > 0 && name.length <= 512 && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name)
+  return typeof name === 'string' && name.trim() === name && name.length > 0 && name.length <= 512 && isOverviewText(name)
     ? { typeId, name, mapped: true } : { typeId, name: `Type ${typeId}`, mapped: false };
 }
 function summarize(selection: Selection, response: unknown, now: () => number): MarketTransactionsAnalytics {

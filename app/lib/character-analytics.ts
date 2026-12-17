@@ -1,7 +1,7 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { OverviewDataError, analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
-import type { CharacterAnalytics, CharacterAnalyticsRequest, CharacterAnalyticsSection, CharacterAnalyticsStatus, CharacterAttributesAnalytics, CharacterQueueAnalytics, CharacterQueueEntry, CharacterSkillGroup, CharacterSkillsAnalytics, CharacterTrainingSchedule } from './character-analytics-types';
+import { OverviewDataError, analyticsCacheExpiry, analyticsCacheFreshness, isOverviewText, overviewDate } from './overview-summary';
+import type { CharacterAnalytics, CharacterAnalyticsRequest, CharacterAnalyticsSection, CharacterAnalyticsStatus, CharacterAttributesAnalytics, CharacterQueueAnalytics, CharacterQueueEntry, CharacterSkill, CharacterSkillGroup, CharacterSkillsAnalytics, CharacterTrainingSchedule } from './character-analytics-types';
 
 const skillsScope = 'esi-skills.read_skills.v1';
 const queueScope = 'esi-skills.read_skillqueue.v1';
@@ -83,26 +83,34 @@ async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promis
   try { const value = await Promise.race([work(), interrupted]); signal.throwIfAborted(); return value; }
   finally { signal.removeEventListener('abort', cancel); }
 }
-function skillLabel(typeId: number) {
+type SkillLabels = Map<number, Pick<CharacterSkill, 'name' | 'groupId' | 'groupName'>>;
+function usableLabel(value: unknown) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 512 && value === value.trim() && isOverviewText(value);
+}
+function skillLabel(typeId: number, labels: SkillLabels) {
+  const cached = labels.get(typeId);
+  if (cached) return cached;
   const item = findPublishedManufacturingItem(typeId);
   // Only public skill-category labels from the bundled SDE may enter this DTO.
   // An unknown/new type remains separate from known skill groups.
-  return item?.categoryId === 16
+  const label = item?.categoryId === 16 && integer(item.groupId, 1) && usableLabel(item.name) && usableLabel(item.groupName)
     ? { name: item.name, groupId: item.groupId, groupName: item.groupName }
     : { name: `Type ${typeId}`, groupId: null, groupName: 'Unknown skill group' };
+  labels.set(typeId, label);
+  return label;
 }
 function total(left: number, right: number): number {
   const value = left + right;
   return integer(value) ? value : invalid();
 }
-function skills(data: unknown): CharacterSkillsAnalytics {
+function skills(data: unknown, labels: SkillLabels): CharacterSkillsAnalytics {
   if (!record(data) || !integer(data.total_sp) || !Array.isArray(data.skills) || data.skills.length > 2000) return invalid();
   const seen = new Set<number>();
   const rows = data.skills.map(row => {
     if (!record(row) || !integer(row.skill_id, 1) || seen.has(row.skill_id) || !integer(row.trained_skill_level, 0, 5) || !integer(row.active_skill_level, 0, 5) || !integer(row.skillpoints_in_skill)) return invalid();
     seen.add(row.skill_id);
     // Expert systems can make an active level higher than the trained level.
-    return { typeId: row.skill_id, ...skillLabel(row.skill_id), trainedLevel: row.trained_skill_level, activeLevel: row.active_skill_level, skillpoints: row.skillpoints_in_skill };
+    return { typeId: row.skill_id, ...skillLabel(row.skill_id, labels), trainedLevel: row.trained_skill_level, activeLevel: row.active_skill_level, skillpoints: row.skillpoints_in_skill };
   }).sort((a, b) => b.skillpoints - a.skillpoints || a.typeId - b.typeId);
   const groups = new Map<number | null, CharacterSkillGroup>();
   const levels = Array.from({ length: 6 }, (_, level) => ({ level, trainedCount: 0, activeCount: 0 }));
@@ -146,7 +154,7 @@ export function buildTrainingSchedule(entries: readonly CharacterQueueEntry[], a
   schedule.daily = [...daily].sort(([left], [right]) => left.localeCompare(right)).map(([date, entries]) => ({ date, entries }));
   return schedule;
 }
-function queue(data: unknown, now: number): CharacterQueueAnalytics {
+function queue(data: unknown, now: number, labels: SkillLabels): CharacterQueueAnalytics {
   // The API has no maxItems contract. This is a local safety limit, not the
   // game's queue capacity; reject oversized responses rather than omit rows.
   if (!Array.isArray(data) || data.length > 1000) return invalid();
@@ -160,7 +168,7 @@ function queue(data: unknown, now: number): CharacterQueueAnalytics {
     if (startAt !== null && finishAt !== null && Date.parse(finishAt) < Date.parse(startAt)) return invalid();
     const levelStartSp = optionalNumber(row.level_start_sp), levelEndSp = optionalNumber(row.level_end_sp);
     if (levelStartSp !== null && levelEndSp !== null && levelEndSp < levelStartSp) return invalid();
-    return { position: row.queue_position, typeId: row.skill_id, name: skillLabel(row.skill_id).name, finishedLevel: row.finished_level, startAt, finishAt, levelStartSp, levelEndSp, trainingStartSp: optionalNumber(row.training_start_sp) };
+    return { position: row.queue_position, typeId: row.skill_id, name: skillLabel(row.skill_id, labels).name, finishedLevel: row.finished_level, startAt, finishAt, levelStartSp, levelEndSp, trainingStartSp: optionalNumber(row.training_start_sp) };
   }).sort((a, b) => a.position - b.position);
   const futureFinishes = entries.flatMap(row => row.finishAt !== null && Date.parse(row.finishAt) > now ? [row.finishAt] : []).sort();
   return {
@@ -219,6 +227,7 @@ export function createCharacterAnalyticsReader(dependencies: Dependencies) {
       message: 'One selected connected character. Sections are separate ESI snapshots with independent freshness; they are not a synchronized training history. Nothing is saved.',
       skills: blank(skillsScope, 'unavailable', unavailable), queue: blank(queueScope, 'unavailable', unavailable), attributes: blank(skillsScope, 'unavailable', unavailable),
     };
+    const labels: SkillLabels = new Map();
     let blocked = '';
     // Sequential reads avoid token-refresh contention and stop after a rate
     // limit, changed authorization or the shared request deadline.
@@ -238,8 +247,8 @@ export function createCharacterAnalyticsReader(dependencies: Dependencies) {
         const retrievedAt = overviewDate(response.retrievedAt)!;
         if (Date.parse(retrievedAt) > now() + 60000) return invalid();
         const metadata = { status: 'ready' as const, scope: spec.scope, message: notes[spec.key], retrievedAt, cacheExpires: cacheExpiry(response, Date.parse(retrievedAt)), freshness: 'unknown' as const };
-        if (spec.key === 'skills') result.skills = { ...metadata, data: skills(response.data) };
-        else if (spec.key === 'queue') result.queue = { ...metadata, data: queue(response.data, now()) };
+        if (spec.key === 'skills') result.skills = { ...metadata, data: skills(response.data, labels) };
+        else if (spec.key === 'queue') result.queue = { ...metadata, data: queue(response.data, now(), labels) };
         else result.attributes = { ...metadata, data: attributes(response.data) };
         check();
       } catch (error) {

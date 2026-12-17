@@ -23,6 +23,7 @@ export type ManufacturingCard = {
   readiness: ManufacturingReadiness; availableWalletISK: string | null; cashRequiredISK: string | null;
   economicCostISK: string | null; profitISK: string | null; listedProfitISK: string | null; affordable: boolean | null;
   recipeCurrent: boolean; stockCoverage: string; ownOrdersComplete: boolean;
+  quoteValidUntil: string | null;
   materials: ManufacturingMaterial[]; reasons: string[];
   freshness: { label: string; status: 'fresh' | 'stale' | 'unknown'; cacheExpires: string | null }[];
 };

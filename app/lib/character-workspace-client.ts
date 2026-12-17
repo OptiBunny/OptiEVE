@@ -1,5 +1,5 @@
 import { ConnectionResponseError, readWorkspacePayload } from './connection-client';
-import { overviewDate } from './overview-summary';
+import { isOverviewText, overviewDate } from './overview-summary';
 import type { CharacterWorkspace, CharacterWorkspaceRequest } from './character-workspace-types';
 
 const industryViews = ['blueprints', 'research', 'planets', 'mining'];
@@ -53,7 +53,7 @@ function validLabels(value: Record<string, unknown>, args: CharacterWorkspaceReq
   for (const entry of labels.names) {
     if (!record(entry) || !keys(entry, ['id', 'category', 'name']) || !integer(entry.id, 1) || seen.has(entry.id) ||
         typeof entry.category !== 'string' || !expected.get(entry.id)?.has(entry.category) || typeof entry.name !== 'string' ||
-        !entry.name.trim() || entry.name !== entry.name.trim() || entry.name.length > 512 || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(entry.name)) return false;
+        !entry.name.trim() || entry.name !== entry.name.trim() || entry.name.length > 512 || !isOverviewText(entry.name)) return false;
     seen.add(entry.id);
   }
   const generatedAt = Date.parse(value.generatedAt as string);
@@ -87,13 +87,22 @@ const metricLabels: Record<string, string[]> = {
 
 export function characterWorkspaceResponse(value: unknown, args: CharacterWorkspaceRequest): CharacterWorkspace {
   const invalid = (): never => { throw new ConnectionResponseError(`The ${workspaceName(args)} service returned an incomplete response. Please try again.`); };
-  if (!request(args) || !record(value) || !keys(value, ['view', 'characterId', 'generatedAt', 'status', 'coverage', 'message', 'scope', 'retrievedAt', 'cacheExpires', 'metrics', 'columns', 'rows', 'next', 'labels']) ||
+  if (!request(args) || !record(value) || !keys(value, ['view', 'characterId', 'generatedAt', 'status', 'coverage', 'message', 'scope', 'retrievedAt', 'cacheExpires', 'metrics', 'columns', 'rows', 'next', 'labels', 'recovery']) ||
       value.characterId !== args.characterId || value.view !== args.view || !metadataDate(value.generatedAt) || !text(value.message) || value.scope !== scopes[args.view] ||
       typeof value.status !== 'string' || !['ready', 'partial', 'needs_permission', 'unavailable', 'error'].includes(value.status) ||
       typeof value.coverage !== 'string' || !['complete', 'partial', 'unknown', 'unavailable'].includes(value.coverage) ||
       !nullableDate(value.retrievedAt) || !nullableDate(value.cacheExpires) || !Array.isArray(value.metrics) || !Array.isArray(value.columns) ||
       !Array.isArray(value.rows) || value.rows.length > 100) return invalid();
   const available = value.status === 'ready' || value.status === 'partial';
+  if (value.recovery !== undefined) {
+    const failed = value.status === 'unavailable' || value.status === 'error';
+    const missingAccess = value.status === 'needs_permission' || value.status === 'unavailable';
+    const missingSlice = value.status === 'partial' && value.coverage === 'unknown' && 'offset' in args && !!args.offset;
+    if (value.rows.length || value.metrics.length || value.next !== null ||
+        !(value.recovery === 'retry' && failed ||
+          value.recovery === 'review_access' && missingAccess ||
+          value.recovery === 'first_batch' && (failed || missingSlice))) return invalid();
+  }
   if (!available) {
     if (value.coverage !== 'unavailable' || value.metrics.length || value.columns.length || value.rows.length || value.next !== null || !validLabels(value, args)) return invalid();
     return value as CharacterWorkspace;
@@ -180,10 +189,13 @@ export function characterWorkspaceResponse(value: unknown, args: CharacterWorksp
   return value as CharacterWorkspace;
 }
 
+const countFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+const utcFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' });
+
 export function formatCharacterValue(value: string | number, item: CharacterWorkspace['columns'][number] | CharacterWorkspace['metrics'][number]): string {
-  if (item.unit === 'datetime' && date(value)) return new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }) + ' UTC';
+  if (item.unit === 'datetime' && date(value)) return utcFormat.format(new Date(value)) + ' UTC';
   if (typeof value === 'number' && item.unit === 'standing') return (value > 0 ? '+' : '') + String(value);
-  if (typeof value === 'number' && (item.unit === 'count' || item.unit === 'LP')) return new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(value) + (item.unit === 'LP' ? ' LP' : '');
+  if (typeof value === 'number' && (item.unit === 'count' || item.unit === 'LP')) return countFormat.format(value) + (item.unit === 'LP' ? ' LP' : '');
   if (typeof value === 'number' && (item.unit === 'RP' || item.unit === 'RP/day')) return `${String(value)} ${item.unit}`;
   return String(value);
 }

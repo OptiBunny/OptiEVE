@@ -1,7 +1,7 @@
 import { buildCharacterRequest, type CharacterReadArgs } from './character-data';
 import { EveError, listConnections, readCharacterData } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { analyticsCacheFreshness, latestOrderIssue } from './overview-summary';
+import { analyticsCacheFreshness, isOverviewText, latestOrderIssue } from './overview-summary';
 import { walletActivityDate, walletActivityExpiry } from './wallet-analytics';
 import type { HistoricalOrder, HistoricalOrders, HistoricalOrdersArgs, HistoricalOrderType } from './historical-orders-types';
 
@@ -79,7 +79,7 @@ function unitPrice(value: unknown): string {
 function typeLabel(typeId: number): HistoricalOrderType {
   const name = findPublishedManufacturingItem(typeId)?.name;
   if (typeof name === 'string' && name.length > 0 && name.length <= 128 && name.trim() === name &&
-      !/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(name)) return { typeId, name, mapped: true };
+      isOverviewText(name)) return { typeId, name, mapped: true };
   return { typeId, name: 'Type ' + typeId, mapped: false };
 }
 

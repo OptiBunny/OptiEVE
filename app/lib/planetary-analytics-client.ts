@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { isOverviewText } from './overview-summary';
 import type { PlanetaryAnalytics, PlanetaryAnalyticsArgs } from './planetary-analytics-types';
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), id = count.min(1), rows = count.max(1000);
 const date = z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
 const dayDate = z.string().length(10).regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value);
-const text = z.string().max(2048), label = z.string().min(1).max(512).refine(value => value.trim() === value && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value));
+const text = z.string().max(2048), label = z.string().min(1).max(512).refine(value => value.trim() === value && isOverviewText(value));
 const argsSchema = z.strictObject({ characterId: id, planetId: id });
 const source = z.strictObject({ status: z.enum(['not_requested', 'ready', 'unavailable', 'error']), message: text, rows: rows.nullable(), freshness: z.strictObject({ state: z.enum(['fresh', 'stale', 'unknown']), retrievedAt: date.nullable(), cacheExpires: date.nullable(), lastModified: date.nullable() }) });
 const schema = z.strictObject({
@@ -42,7 +43,15 @@ export function planetaryAnalyticsResponse(value: unknown, input: PlanetaryAnaly
   if (layout.rows !== summary.pins || summary.extractorPins !== entries.length || summary.pinsWithoutExtractorDetails !== summary.pins - entries.length || summary.missingExpiryPins !== missingExpiry || summary.missingProductPins !== missingProduct || summary.pinCountMatchesListing !== (summary.pins === result.colony.reportedPins) ||
       entries.some((row, index) => row.reference !== index + 1 || (row.productTypeId === null) !== (row.productName === null) || index > 0 && entries[index - 1].expiresAt !== null && row.expiresAt !== null && entries[index - 1].expiresAt! > row.expiresAt || index > 0 && entries[index - 1].expiresAt === null && row.expiresAt !== null)) throw invalid();
   const counts = [0, 0, 0, 0, 0, missingExpiry], daily = new Map<string, number>();
+  const names = new Map<number, string>();
+  function rememberName(id: number, name: string) {
+    const known = names.get(id);
+    if (known !== undefined && known !== name) throw invalid();
+    names.set(id, name);
+  }
   for (const row of entries) {
+    rememberName(row.typeId, row.typeName);
+    if (row.productTypeId !== null && row.productName !== null) rememberName(row.productTypeId, row.productName);
     if (row.expiresAt === null) continue;
     const delta = Date.parse(row.expiresAt) - now;
     counts[delta <= 0 ? 0 : delta <= 86400000 ? 1 : delta <= 604800000 ? 2 : delta <= 2592000000 ? 3 : 4]++;

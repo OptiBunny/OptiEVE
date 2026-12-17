@@ -7,10 +7,12 @@ export type ManufacturingStockInput = {
   hangarDivisions?: number[];
   materialTypeIds: number[];
   providerComplete: boolean;
+  separateDeliveries?: boolean;
 };
 export type ManufacturingStockProjection = {
   complete: boolean;
   quantities: Array<{ typeId: number; quantity: number }>;
+  deliveries?: Array<{ typeId: number; quantity: number }>;
   byDivision: Record<string, Record<string, number>>;
   issues: string[];
 };
@@ -48,20 +50,48 @@ function asset(value: unknown): value is Asset {
  * installation, container withdrawal rights or current facility services.
  */
 export function projectManufacturingStock(input: ManufacturingStockInput): ManufacturingStockProjection {
-  const issues = new Set<string>();
-  const unknown = (): ManufacturingStockProjection => ({ complete: false, quantities: [], byDivision: {}, issues: [...issues] });
+  return projectSelections(input, [input])[0];
+}
+
+type Selection = Pick<ManufacturingStockInput, 'selectedStockLocationIds' | 'hangarDivisions'>;
+type Snapshot = Omit<ManufacturingStockInput, keyof Selection>;
+
+/** Split one snapshot into disjoint sites without sharing quantities or division access. */
+export function projectStockByFacility(input: Snapshot, divisionsAt: (site: number) => number[] | undefined) {
+  const sites = input.verifiedFacilityIds;
+  if (!ids(sites, 10)) return new Map<number, ManufacturingStockProjection>();
+  const results = projectSelections(input, sites.map(site => ({
+    selectedStockLocationIds: [site], hangarDivisions: divisionsAt(site),
+  })));
+  return new Map(sites.map((site, i) => [site, results[i]]));
+}
+
+function projectSelections(input: Snapshot, selections: Selection[]): ManufacturingStockProjection[] {
+  const unknown = (issues: string[]): ManufacturingStockProjection => ({ complete: false, quantities: [], byDivision: {}, issues });
+  const invalid = (issue: string) => selections.map(() => unknown([issue]));
   if (!record(input) || !Array.isArray(input.rows) || input.rows.length > MAX_ROWS ||
       !['character', 'corporation'].includes(input.resourceEntity) || typeof input.providerComplete !== 'boolean' ||
-      !ids(input.verifiedFacilityIds, 10) || !ids(input.selectedStockLocationIds, 10) || !ids(input.materialTypeIds, 100) ||
-      (input.resourceEntity === 'corporation' ? !ids(input.hangarDivisions, 7, 7) : input.hangarDivisions !== undefined)) {
-    issues.add('The stock selection or bounded asset snapshot is invalid.'); return unknown();
+      !ids(input.verifiedFacilityIds, 10) || !ids(input.materialTypeIds, 100) ||
+      selections.some(s => !ids(s.selectedStockLocationIds, 10) ||
+        (input.resourceEntity === 'corporation' ? !ids(s.hangarDivisions, 7, 7) : s.hangarDivisions !== undefined))) {
+    return invalid('The stock selection or bounded asset snapshot is invalid.');
   }
-  if (!input.providerComplete) { issues.add('The asset provider did not establish complete snapshot coverage.'); return unknown(); }
-  const byId = new Map<number, Asset>(), facilities = new Set(input.verifiedFacilityIds), selected = new Set(input.selectedStockLocationIds);
-  const materials = new Set(input.materialTypeIds), divisions = new Set(input.hangarDivisions ?? []);
+  if (!input.providerComplete) return invalid('The asset provider did not establish complete snapshot coverage.');
+  const byId = new Map<number, Asset>(), facilities = new Set(input.verifiedFacilityIds);
+  const materials = new Set(input.materialTypeIds);
+  const buckets = selections.map(s => {
+    const quantities = new Map<number, number>(input.materialTypeIds.map(id => [id, 0]));
+    const byDivision: ManufacturingStockProjection['byDivision'] = {};
+    return { divisions: new Set(s.hangarDivisions ?? []), issues: new Set<string>(), quantities, deliveries: new Map(quantities), byDivision };
+  });
+  type Bucket = typeof buckets[number];
+  const selected = new Map<number, Bucket>();
+  selections.forEach((s, i) => {
+    for (const id of s.selectedStockLocationIds) selected.set(id, buckets[i]);
+  });
   for (const value of input.rows) {
     if (!asset(value) || byId.has(value.item_id) || facilities.has(value.item_id)) {
-      issues.add('The asset snapshot contains an invalid row, duplicate item or conflicting facility identity.'); return unknown();
+      return invalid('The asset snapshot contains an invalid row, duplicate item or conflicting facility identity.');
     }
     byId.set(value.item_id, value);
   }
@@ -92,7 +122,7 @@ export function projectManufacturingStock(input: ManufacturingStockInput): Manuf
     }
     return fail('An asset ancestry exceeds the supported depth of 16.');
   }
-  function group(path: Trace, selectionOnly = false): string | null {
+  function group(path: Trace, { divisions, issues }: Bucket, selectionOnly = false): string | null {
     let division: number | undefined, personal = false, unsupported = false;
     for (const row of path.rows) {
       const match = /^CorpSAG([1-7])$/.exec(row.location_flag);
@@ -123,23 +153,40 @@ export function projectManufacturingStock(input: ManufacturingStockInput): Manuf
   }
   // Validate the explicit roots independently, including selections with no
   // material stacks. Selecting overlapping roots never duplicates a stack.
-  for (const location of selected) {
+  for (const [location, bucket] of selected) {
     if (facilities.has(location)) continue;
+    const { issues, divisions } = bucket;
     const row = byId.get(location);
     if (!row || !row.is_singleton || row.is_blueprint_copy === true) { issues.add('A selected stock location is not an observed singleton container, office or verified facility.'); continue; }
     const path = trace(row);
     if (path.terminal !== 'verified') { issues.add(path.issue ?? 'A selected stock location is outside the verified facilities.'); continue; }
-    const division = group(path, true);
+    const division = group(path, bucket, true);
     if (input.resourceEntity === 'corporation' && division !== null && division !== 'office' && !divisions.has(Number(division))) issues.add('A selected stock container belongs to a corporation division that was not selected.');
   }
-  if (issues.size) return unknown();
-  const quantities = new Map<number, number>(input.materialTypeIds.map(typeId => [typeId, 0])), byDivision: Record<string, Record<string, number>> = {};
   for (const row of byId.values()) {
     if (!materials.has(row.type_id) || row.is_singleton || row.is_blueprint_copy === true) continue;
     const path = trace(row);
-    if (path.terminal === 'unknown') { issues.add(path.issue!); continue; }
-    if (path.terminal !== 'verified' || !path.locations.some(location => selected.has(location))) continue;
-    const division = group(path);
+    // Unknown ancestry could hide stock at any selected root. A known path
+    // with an unsupported storage flag invalidates only its actual site.
+    if (path.terminal === 'unknown') {
+      for (const bucket of buckets) bucket.issues.add(path.issue!);
+      continue;
+    }
+    if (path.terminal !== 'verified') continue;
+    const root = path.locations.find(location => selected.has(location));
+    if (root === undefined) continue;
+    const bucket = selected.get(root)!;
+    const { issues, divisions, quantities, deliveries, byDivision } = bucket;
+    // Delivery bays are independent of hangar divisions. Accept only directly
+    // attributed stacks, never a container inferred to be a delivery bay.
+    if (input.separateDeliveries === true && path.rows.length === 1 &&
+        (input.resourceEntity === 'corporation' ? row.location_flag === 'CorpDeliveries' : ['Deliveries', 'CapsuleerDeliveries'].includes(row.location_flag))) {
+      const quantity = deliveries.get(row.type_id)! + row.quantity;
+      if (quantity > MAX_QUANTITY) issues.add('The delivery quantity exceeds the exact supported calculation limit.');
+      else deliveries.set(row.type_id, quantity);
+      continue;
+    }
+    const division = group(path, bucket);
     if (division === null || input.resourceEntity === 'corporation' && !divisions.has(Number(division))) continue;
     const quantity = quantities.get(row.type_id)! + row.quantity;
     if (!Number.isSafeInteger(quantity) || quantity > MAX_QUANTITY) { issues.add('The selected stock quantity exceeds the exact supported calculation limit.'); continue; }
@@ -147,6 +194,7 @@ export function projectManufacturingStock(input: ManufacturingStockInput): Manuf
     const totals = byDivision[division] ??= {};
     totals[String(row.type_id)] = (totals[String(row.type_id)] ?? 0) + row.quantity;
   }
-  if (issues.size) return unknown();
-  return { complete: true, quantities: [...quantities].sort(([a], [b]) => a - b).map(([typeId, quantity]) => ({ typeId, quantity })), byDivision, issues: [] };
+  const totals = (values: Map<number, number>) => [...values].sort(([a], [b]) => a - b).map(([typeId, quantity]) => ({ typeId, quantity }));
+  return buckets.map(({ quantities, deliveries, byDivision, issues }) => issues.size ? unknown([...issues]) :
+    { complete: true, quantities: totals(quantities), ...(input.separateDeliveries === true ? { deliveries: totals(deliveries) } : {}), byDivision, issues: [] });
 }

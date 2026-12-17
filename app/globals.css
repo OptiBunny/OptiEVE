@@ -1,4 +1,6 @@
 @import "tailwindcss" source(".");
+@import "./supply.css";
+.eve-refresh{font-size:.875rem;line-height:1.55;opacity:.84;margin-block:.5rem;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .hero-actions{display:flex;flex-wrap:wrap;gap:12px;align-items:stretch;margin-top:16px}
 .hero-actions .primary{width:auto;margin:0}
 .hero-actions .primary:focus-visible,.notice .small:focus-visible{outline:3px solid #fff;outline-offset:3px}

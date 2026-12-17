@@ -1,6 +1,6 @@
 import { EveError, listConnections, readEve, type ReadArgs } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, isOverviewText, overviewDate } from './overview-summary';
 import type { InventoryAnalytics, InventoryAnalyticsArgs, InventoryLocationKind } from './inventory-analytics-types';
 
 type Dependencies = {
@@ -92,6 +92,9 @@ function summarize(selected: Selection, response: unknown, now: () => number): I
   const retrievedAt = overviewDate(response.retrievedAt);
   if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return invalid();
   const pages = response.pages as number | null, more = pages === null ? null : selected.page < pages, nextPage = more === true && selected.page < 500 ? selected.page + 1 : null;
+  // An empty slice of a declared multi-page feed cannot establish a zero
+  // asset count or a zero reference subtotal for that slice.
+  if (pages !== null && pages > 1 && response.data.length === 0) return invalid();
   if (response.nextPage !== nextPage || response.pageLimit !== undefined && response.pageLimit !== 500 || response.morePagesAvailable !== undefined && response.morePagesAvailable !== more || response.pageLimitReached !== undefined && response.pageLimitReached !== (selected.page === 500 && more !== false)) return invalid();
   const ids = new Set<number>(), types = new Map<number, InventoryAnalytics['types'][number]>();
   const locations = new Map<number, InventoryAnalytics['locations'][number] & { typeIds: Set<number> }>();
@@ -104,17 +107,24 @@ function summarize(selected: Selection, response: unknown, now: () => number): I
         row.is_blueprint_copy !== undefined && typeof row.is_blueprint_copy !== 'boolean' || typeof row.location_type !== 'string' || !['station', 'solar_system', 'item', 'other'].includes(row.location_type) ||
         typeof row.location_flag !== 'string' || !row.location_flag.trim() || row.location_flag.length > 80 || /[\x00-\x1f\x7f]/.test(row.location_flag)) return invalid();
     ids.add(row.item_id);
-    const known = findPublishedManufacturingItem(row.type_id);
-    if (!known) unmappedTypeRecords++;
-    const type = types.get(row.type_id) ?? {
-      typeId: row.type_id, name: known?.name ?? `Type ${row.type_id}`, groupId: known?.groupId ?? null, groupName: known?.groupName ?? 'Unmapped group', categoryId: known?.categoryId ?? null, categoryName: known?.categoryName ?? 'Unmapped category',
-      records: 0, quantity: 0, singletonRecords: 0, blueprintCopyRecords: 0, blueprintCopyUnknownRecords: 0,
-    };
+    let type = types.get(row.type_id);
+    if (!type) {
+      const item = findPublishedManufacturingItem(row.type_id);
+      const known = item && [item.name, item.groupName, item.categoryName].every(label =>
+        typeof label === 'string' && label.length > 0 && label.length <= 512 && label.trim() === label && isOverviewText(label)) ? item : null;
+      type = {
+        typeId: row.type_id, name: known?.name ?? `Type ${row.type_id}`,
+        groupId: known?.groupId ?? null, groupName: known?.groupName ?? 'Unmapped group',
+        categoryId: known?.categoryId ?? null, categoryName: known?.categoryName ?? 'Unmapped category',
+        records: 0, quantity: 0, singletonRecords: 0, blueprintCopyRecords: 0, blueprintCopyUnknownRecords: 0,
+      };
+      types.set(row.type_id, type);
+    }
+    if (type.categoryId === null) unmappedTypeRecords++;
     if (type.quantity > Number.MAX_SAFE_INTEGER - row.quantity) return invalid();
     type.records++; type.quantity += row.quantity;
     if (row.is_singleton) { type.singletonRecords++; singletonRecords++; }
     if (row.is_blueprint_copy === true) { type.blueprintCopyRecords++; blueprintCopyRecords++; }
-    types.set(row.type_id, type);
     const location = locations.get(row.location_id) ?? { locationId: row.location_id, kind: row.location_type as InventoryLocationKind, records: 0, typeCount: 0, typeIds: new Set<number>() };
     if (location.kind !== row.location_type) return invalid();
     location.records++; location.typeIds.add(row.type_id); location.typeCount = location.typeIds.size; locations.set(row.location_id, location);
@@ -137,7 +147,7 @@ function summarize(selected: Selection, response: unknown, now: () => number): I
   const kind = pages === null ? 'unknown' : pages === 1 && selected.page === 1 ? 'complete_returned_list' : 'partial';
   const complete = kind === 'complete_returned_list' && state === 'fresh' && unmappedTypeRecords === 0;
   return {
-    ...blank(selected, completed, complete ? 'ready' : 'partial', `Selected inventory page ${selected.page}${pages === null ? '; provider page count is unknown' : ` of ${pages}`}. Charts count returned records only. Source freshness is ${state}.` + (unmappedTypeRecords ? ` ${unmappedTypeRecords} records have types absent from the pinned public catalog.` : '')),
+    ...blank(selected, completed, complete ? 'ready' : 'partial', `Selected inventory page ${selected.page}${pages === null ? '; provider page count is unknown' : ` of ${pages}`}. Charts count returned records only. Source freshness is ${state}.` + (unmappedTypeRecords ? ` The type for ${unmappedTypeRecords} ${unmappedTypeRecords === 1 ? 'record' : 'records'} could not be mapped using the pinned public catalog.` : '')),
     corporationId: selected.entity === 'corporation' ? response.corporationId as number : null,
     coverage: { kind, page: selected.page, pages, nextPage, previousPage: selected.page > 1 ? selected.page - 1 : null, pageLimitReached: selected.page === 500 && more !== false, records: ids.size },
     freshness: { state, retrievedAt, cacheExpires, lastModified: headerTime(response.lastModified) === null ? null : new Date(headerTime(response.lastModified)!).toISOString() },

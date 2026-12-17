@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { isOverviewText } from './overview-summary';
 import { compareMarketISK, groupMarketTransactionCells } from './market-transactions-grouping';
 import type { MarketTransactionsAnalytics, MarketTransactionsArgs } from './market-transactions-types';
 
@@ -10,7 +11,7 @@ const maximumQuantity = 22517998136852477500n, maximumGross = '20282409603651665
 const quantityPattern = /^(?:0|[1-9]\d{0,19})$/, moneyPattern = /^(?:0|[1-9]\d{0,35})\.\d{2,324}$/;
 const quantity = z.string().max(20).regex(quantityPattern).refine(value => quantityPattern.test(value) && BigInt(value) <= maximumQuantity);
 const money = z.string().max(361).regex(moneyPattern).refine(value => moneyPattern.test(value) && (value.split('.')[1].length === 2 || !value.endsWith('0')) && compareMarketISK(value, maximumGross) <= 0);
-const name = z.string().min(1).max(512).refine(value => value.trim() === value && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value)), text = z.string().max(2048), entity = z.enum(['character', 'corporation']);
+const name = z.string().min(1).max(512).refine(value => value.trim() === value && isOverviewText(value)), text = z.string().max(2048), entity = z.enum(['character', 'corporation']);
 const argsSchema = z.strictObject({ characterId: id, entity, division: id.max(7).optional(), fromId: id.optional() }).refine(value => (value.entity === 'corporation' ? value.division !== undefined : !Object.hasOwn(value, 'division')) && (!Object.hasOwn(value, 'fromId') || value.fromId !== undefined));
 const schema = z.strictObject({
   characterId: id, entity, corporationId: id.nullable(), division: id.max(7).nullable(), generatedAt: iso, status: z.enum(['ready', 'partial', 'needs_permission', 'unavailable', 'error']), message: text,

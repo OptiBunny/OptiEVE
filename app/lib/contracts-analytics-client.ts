@@ -11,6 +11,7 @@ const argsSchema = z.strictObject({ characterId: id, entity, page: id.max(500).o
 const schema = z.strictObject({
   characterId: id, entity, corporationId: id.nullable(), generatedAt: date, status: z.enum(['ready', 'partial', 'needs_permission', 'unavailable', 'error']), message: text,
   scope: z.enum(['esi-contracts.read_character_contracts.v1', 'esi-contracts.read_corporation_contracts.v1']),
+  recovery: z.enum(['retry', 'review_access']).optional(),
   coverage: z.strictObject({ kind: z.enum(['complete_returned_response', 'partial', 'unknown', 'unavailable']), page: id.max(500), pages: id.nullable(), nextPage: id.max(500).nullable(), previousPage: id.max(500).nullable(), pageLimitReached: z.boolean(), rows }),
   freshness: z.strictObject({ state: z.enum(['fresh', 'stale', 'unknown']), retrievedAt: date.nullable(), cacheExpires: date.nullable(), lastModified: date.nullable() }),
   summary: z.strictObject({ contracts: rows, outstanding: rows, inProgress: rows, outstandingPastExpiry: rows, outstandingDueWithin24h: rows }).nullable(),
@@ -26,6 +27,8 @@ export function contractsAnalyticsResponse(value: unknown, input: ContractsAnaly
   const parsed = schema.safeParse(value); if (!parsed.success) throw invalid();
   const result = parsed.data, args = selected.data, page = args.page ?? 1, corporation = args.entity === 'corporation', coverage = result.coverage, fresh = result.freshness;
   if (result.characterId !== args.characterId || result.entity !== args.entity || result.scope !== (corporation ? 'esi-contracts.read_corporation_contracts.v1' : 'esi-contracts.read_character_contracts.v1') || coverage.page !== page || coverage.previousPage !== (page > 1 ? page - 1 : null) || !corporation && result.corporationId !== null) throw invalid();
+  if (result.recovery !== undefined && result.status !== 'unavailable' &&
+      !(result.status === 'error' && result.recovery === 'retry')) throw invalid();
   if (result.status !== 'ready' && result.status !== 'partial') {
     if (result.corporationId !== null || coverage.kind !== 'unavailable' || coverage.rows !== 0 || coverage.pages !== null || coverage.nextPage !== null || coverage.pageLimitReached || result.summary !== null || result.contracts.length || result.statusCounts.length || result.typeCounts.length || fresh.state !== 'unknown' || fresh.retrievedAt !== null || fresh.cacheExpires !== null || fresh.lastModified !== null) throw invalid();
     return result;
@@ -33,13 +36,30 @@ export function contractsAnalyticsResponse(value: unknown, input: ContractsAnaly
   const more = coverage.pages === null ? null : page < coverage.pages, kind = coverage.pages === null ? 'unknown' : page === 1 && coverage.pages === 1 ? 'complete_returned_response' : 'partial';
   if (corporation && result.corporationId === null || coverage.kind !== kind || coverage.pages !== null && coverage.pages < page || coverage.nextPage !== (more && page < 500 ? page + 1 : null) || coverage.pageLimitReached !== (page === 500 && more !== false) ||
       fresh.retrievedAt === null || Date.parse(fresh.retrievedAt) > Date.parse(result.generatedAt) + 60000 || fresh.state !== (fresh.retrievedAt > result.generatedAt || fresh.cacheExpires === null ? 'unknown' : Date.parse(fresh.cacheExpires) <= Date.parse(result.generatedAt) ? 'stale' : 'fresh') || result.summary === null) throw invalid();
-  const contracts = result.contracts, summary = result.summary, now = Date.parse(result.generatedAt), outstanding = contracts.filter(row => row.status === 'outstanding');
-  if (coverage.rows !== contracts.length || summary.contracts !== contracts.length || new Set(contracts.map(row => row.contractId)).size !== contracts.length ||
-      summary.outstanding !== outstanding.length || summary.inProgress !== contracts.filter(row => row.status === 'in_progress').length ||
-      summary.outstandingPastExpiry !== outstanding.filter(row => Date.parse(row.offerExpiresAt) <= now).length || summary.outstandingDueWithin24h !== outstanding.filter(row => Date.parse(row.offerExpiresAt) > now && Date.parse(row.offerExpiresAt) <= now + 86400000).length ||
-      contracts.some((row, index) => row.offerExpiresAt < row.issuedAt || row.acceptedAt !== null && row.acceptedAt < row.issuedAt || index > 0 && (contracts[index - 1].offerExpiresAt > row.offerExpiresAt || contracts[index - 1].offerExpiresAt === row.offerExpiresAt && contracts[index - 1].contractId >= row.contractId)) ||
-      result.statusCounts.length !== statuses.length || statuses.some((status, index) => result.statusCounts[index].status !== status || result.statusCounts[index].count !== contracts.filter(row => row.status === status).length) ||
-      result.typeCounts.length !== types.length || types.some((type, index) => result.typeCounts[index].type !== type || result.typeCounts[index].count !== contracts.filter(row => row.type === type).length) ||
+  const contracts = result.contracts, summary = result.summary, now = Date.parse(result.generatedAt);
+  const latestIssue = Math.min(Date.parse(fresh.retrievedAt), now) + 60000;
+  let pastExpiryCount = 0, dueWithin24hCount = 0;
+  const ids = new Set<number>(), statusCounts = new Map<string, number>(), typeCounts = new Map<string, number>();
+  for (let index = 0; index < contracts.length; index++) {
+    const row = contracts[index];
+    if (ids.has(row.contractId)) throw invalid();
+    ids.add(row.contractId);
+    if (Date.parse(row.issuedAt) > latestIssue) throw invalid();
+    if (row.offerExpiresAt < row.issuedAt || row.acceptedAt !== null && row.acceptedAt < row.issuedAt) throw invalid();
+    if (index > 0 && (contracts[index - 1].offerExpiresAt > row.offerExpiresAt || contracts[index - 1].offerExpiresAt === row.offerExpiresAt && contracts[index - 1].contractId >= row.contractId)) throw invalid();
+    if (row.status === 'outstanding') {
+      const expiry = Date.parse(row.offerExpiresAt);
+      if (expiry <= now) pastExpiryCount++;
+      else if (expiry <= now + 86400000) dueWithin24hCount++;
+    }
+    statusCounts.set(row.status, (statusCounts.get(row.status) ?? 0) + 1);
+    typeCounts.set(row.type, (typeCounts.get(row.type) ?? 0) + 1);
+  }
+  if (coverage.rows !== contracts.length || summary.contracts !== contracts.length ||
+      summary.outstanding !== (statusCounts.get('outstanding') ?? 0) || summary.inProgress !== (statusCounts.get('in_progress') ?? 0) ||
+      summary.outstandingPastExpiry !== pastExpiryCount || summary.outstandingDueWithin24h !== dueWithin24hCount ||
+      result.statusCounts.length !== statuses.length || statuses.some((status, index) => result.statusCounts[index].status !== status || result.statusCounts[index].count !== (statusCounts.get(status) ?? 0)) ||
+      result.typeCounts.length !== types.length || types.some((type, index) => result.typeCounts[index].type !== type || result.typeCounts[index].count !== (typeCounts.get(type) ?? 0)) ||
       result.status !== (kind === 'complete_returned_response' && fresh.state === 'fresh' ? 'ready' : 'partial')) throw invalid();
   return result;
 }

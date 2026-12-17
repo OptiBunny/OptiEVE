@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { isOverviewText } from './overview-summary';
 import type { IndustryAnalytics, IndustryAnalyticsArgs } from './industry-analytics-types';
 import type { InventoryAnalytics, InventoryAnalyticsArgs } from './inventory-analytics-types';
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const id = count.min(1);
 const text = z.string().max(2048);
-const name = z.string().min(1).max(512).refine(value => !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value));
+const name = z.string().min(1).max(512).refine(value => isOverviewText(value));
 // Services normalize timestamps before projection; charts rely on UTC date keys
 // and lexical ordering. Reject offsets or rollover dates in the projected DTO.
 const date = z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
@@ -69,6 +70,7 @@ export function inventoryAnalyticsResponse(value: unknown, input: InventoryAnaly
   }
   const more = coverage.pages === null ? null : page < coverage.pages;
   const kind = coverage.pages === null ? 'unknown' : page === 1 && coverage.pages === 1 ? 'complete_returned_list' : 'partial';
+  if (kind === 'partial' && !coverage.records) throw invalid();
   if (corporation && result.corporationId === null || !validFreshness(result.freshness, result.generatedAt) || coverage.kind !== kind || coverage.pages !== null && coverage.pages < page || coverage.nextPage !== (more && page < 500 ? page + 1 : null) || coverage.pageLimitReached !== (page === 500 && more !== false) || result.summary === null) throw invalid();
   const summary = result.summary, types = result.types;
   if (summary.records !== coverage.records || summary.types !== types.length || summary.locations !== result.locations.length ||
@@ -116,26 +118,53 @@ export function industryAnalyticsResponse(value: unknown, input: IndustryAnalyti
       !corporation && coverage.pages !== null || coverage.pages !== null && page !== null && coverage.pages < page || coverage.nextPage !== (more && page !== null && page < 500 ? page + 1 : null) ||
       coverage.pageLimitReached !== (page === 500 && more !== false) || result.summary === null || coverage.rows !== result.jobs.length || result.summary.jobs !== result.jobs.length ||
       new Set(result.jobs.map(job => job.jobId)).size !== result.jobs.length || result.statusCounts.length !== 6 || new Set(result.statusCounts.map(row => row.status)).size !== 6 ||
-      result.statusCounts.some(row => row.count !== result.jobs.filter(job => job.status === row.status).length) || new Set(result.activityCounts.map(row => row.activityId)).size !== result.activityCounts.length ||
-      result.activityCounts.reduce((sum, row) => sum + row.count, 0) !== result.jobs.length || result.activityCounts.some(row => row.count === 0 || row.count !== result.jobs.filter(job => job.activityId === row.activityId).length || result.jobs.some(job => job.activityId === row.activityId && job.activityLabel !== row.label))) throw invalid();
+      new Set(result.activityCounts.map(row => row.activityId)).size !== result.activityCounts.length ||
+      result.activityCounts.reduce((sum, row) => sum + row.count, 0) !== result.jobs.length) throw invalid();
   const summary = result.summary, jobs = result.jobs, generated = Date.parse(result.generatedAt);
-  if (summary.active !== jobs.filter(job => job.status === 'active').length || summary.ready !== jobs.filter(job => job.status === 'ready').length || summary.paused !== jobs.filter(job => job.status === 'paused').length ||
-      summary.activePastEnd !== jobs.filter(job => job.status === 'active' && Date.parse(job.endAt) <= generated).length ||
-      summary.activeDueWithin24h !== jobs.filter(job => job.status === 'active' && Date.parse(job.endAt) > generated && Date.parse(job.endAt) <= generated + 86400000).length ||
-      summary.unknownBlueprintNames > jobs.filter(job => job.blueprintName === `Type ${job.blueprintTypeId}`).length || summary.unknownProductNames > jobs.filter(job => job.productTypeId !== null && job.productName === `Type ${job.productTypeId}`).length ||
-      result.status !== (kind === 'complete_returned_response' && result.freshness.state === 'fresh' && summary.unknownBlueprintNames === 0 && summary.unknownProductNames === 0 ? 'ready' : 'partial') ||
-      jobs.some(job => job.activityLabel !== (activityLabels[job.activityId] ?? `Activity ${job.activityId}`) || Date.parse(job.endAt) < Date.parse(job.startAt) || (job.productTypeId === null) !== (job.productName === null))) throw invalid();
+  const statusMap = new Map<string, number>();
+  const activityMap = new Map<number, { count: number; label: string }>();
+  const typeNameMap = new Map<number, string>();
+  const buckets = [0, 0, 0, 0, 0];
+  const days = new Map<string, number>();
+  function checkTypeName(typeId: number, name: string | null) {
+    if (name === null) throw invalid();
+    const previous = typeNameMap.get(typeId);
+    if (previous !== undefined && previous !== name) throw invalid();
+    typeNameMap.set(typeId, name);
+  }
+  let unknownBlueprint = 0, unknownProduct = 0;
+  for (const job of jobs) {
+    statusMap.set(job.status, (statusMap.get(job.status) ?? 0) + 1);
+    const entry = activityMap.get(job.activityId);
+    if (entry) { if (entry.label !== job.activityLabel) throw invalid(); entry.count++; }
+    else activityMap.set(job.activityId, { count: 1, label: job.activityLabel });
+    if (job.activityLabel !== (activityLabels[job.activityId] ?? `Activity ${job.activityId}`)) throw invalid();
+    const end = Date.parse(job.endAt);
+    if (end < Date.parse(job.startAt)) throw invalid();
+    if ((job.productTypeId === null) !== (job.productName === null)) throw invalid();
+    if (job.blueprintName === `Type ${job.blueprintTypeId}`) unknownBlueprint++;
+    if (job.productTypeId !== null && job.productName === `Type ${job.productTypeId}`) unknownProduct++;
+    checkTypeName(job.blueprintTypeId, job.blueprintName);
+    if (job.productTypeId !== null) checkTypeName(job.productTypeId, job.productName);
+    if (job.status !== 'active') continue;
+    const offset = end - generated;
+    buckets[offset <= 0 ? 0 : offset <= 86400000 ? 1 : offset <= 604800000 ? 2 : offset <= 2592000000 ? 3 : 4]++;
+    if (offset > 0 && offset <= 2592000000) { const day = job.endAt.slice(0, 10); days.set(day, (days.get(day) ?? 0) + 1); }
+  }
+  if (result.statusCounts.some(row => row.count !== (statusMap.get(row.status) ?? 0)) ||
+      activityMap.size !== result.activityCounts.length ||
+      result.activityCounts.some(row => {
+        const activity = activityMap.get(row.activityId);
+        return !activity || row.count !== activity.count || row.label !== activity.label;
+      }) ||
+      summary.active !== (statusMap.get('active') ?? 0) || summary.ready !== (statusMap.get('ready') ?? 0) || summary.paused !== (statusMap.get('paused') ?? 0) ||
+      summary.activePastEnd !== buckets[0] || summary.activeDueWithin24h !== buckets[1] ||
+      summary.unknownBlueprintNames > unknownBlueprint || summary.unknownProductNames > unknownProduct ||
+      result.status !== (kind === 'complete_returned_response' && result.freshness.state === 'fresh' && summary.unknownBlueprintNames === 0 && summary.unknownProductNames === 0 ? 'ready' : 'partial')) throw invalid();
   // Validate every schedule value independently against the accepted rows and
   // completion timestamp; a plausible aggregate alone is not evidence.
   const schedule = result.schedule;
   if (schedule === null || schedule.asOf !== result.generatedAt) throw invalid();
-  const buckets = [0, 0, 0, 0, 0], days = new Map<string, number>();
-  for (const job of jobs) {
-    if (job.status !== 'active') continue;
-    const offset = Date.parse(job.endAt) - generated;
-    buckets[offset <= 0 ? 0 : offset <= 86400000 ? 1 : offset <= 604800000 ? 2 : offset <= 2592000000 ? 3 : 4]++;
-    if (offset > 0 && offset <= 2592000000) { const day = job.endAt.slice(0, 10); days.set(day, (days.get(day) ?? 0) + 1); }
-  }
   const actual = [schedule.activePastEndJobs, schedule.activeNext24hJobs, schedule.activeDays2To7Jobs, schedule.activeDays8To30Jobs, schedule.activeLaterJobs];
   const daily = [...days].sort(([a], [b]) => a.localeCompare(b));
   if (actual.some((value, index) => value !== buckets[index]) || schedule.daily.length !== daily.length || schedule.daily.some((row, index) => row.date !== daily[index][0] || row.activeJobs !== daily[index][1])) throw invalid();

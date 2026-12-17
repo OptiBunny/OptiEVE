@@ -6,6 +6,12 @@ const palette = ['#81cbe8', '#9ad6b0', '#e8b576', '#b9a1e2', '#ec9eac', '#8faac1
 export const jobStatusColors: Record<IndustryJobStatus, string> = { active: '#81cbe8', ready: '#9ad6b0', paused: '#e8b576', delivered: '#8faac1', cancelled: '#ec9eac', reverted: '#b9a1e2' };
 export const utcTime = (value: string | null) => value ? new Date(value).toISOString().replace('T', ' ').replace('Z', ' UTC') : 'Not reported';
 
+// Automatic reads keep table preferences, but a shorter result can remove
+// the requested page. Show the final available page, or zero for no matches.
+export function tableOffset(requested: number, count: number) {
+  return Math.min(requested, Math.floor(Math.max(0, count - 1) / 100) * 100);
+}
+
 export function RecordDonut({ title, rows, unit }: { title: string; rows: { label: string; count: number; color?: string }[]; unit: string }) {
   const id = useId(), total = rows.reduce((sum, row) => sum + row.count, 0);
   const ordered = [...rows].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));

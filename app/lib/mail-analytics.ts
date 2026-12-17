@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { buildCharacterRequest } from './character-data';
-import { analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, displayTextPrefix, overviewDate } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { MailAnalytics, MailAnalyticsArgs, MailDaily, MailEvidenceStatus, MailFreshness, MailHeader, MailHeaderLabel, MailLabel, MailText } from './mail-analytics-types';
 
@@ -73,10 +73,8 @@ function text(row: Record<string, unknown>, key: string, maximum: number): MailT
   if (!has(row, key)) return { text: null, state: 'missing', truncated: false };
   const value = row[key]; if (typeof value !== 'string') return invalid();
   const redacted: MailText = { text: null, state: 'redacted', truncated: false };
-  if (value.length > 16384 || /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(value)) return redacted;
-  let prefix = '', length = 0;
-  for (const character of value) { if (character.length === 1 && /[\ud800-\udfff]/.test(character)) return redacted; if (length++ < maximum) prefix += character; }
-  return { text: prefix, state: 'reported', truncated: length > maximum };
+  const prefix = value.length <= 16384 && displayTextPrefix(value, maximum);
+  return prefix ? { ...prefix, state: 'reported' } : redacted;
 }
 function envelope(value: unknown, args: { characterId: number; dataset: string; parameters?: Record<string, unknown> }, at: number) {
   bounded(value);

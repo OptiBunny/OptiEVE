@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, isOverviewText, overviewDate } from './overview-summary';
 import type { ActiveImplantsData, CloneAnalytics, CloneAnalyticsRequest, CloneAnalyticsSection, CloneAnalyticsStatus, CloneImplant, JumpClonesData } from './clone-analytics-types';
 
 type Dependencies = {
@@ -77,25 +77,29 @@ async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promis
   try { const value = await Promise.race([work(), interrupted]); signal.throwIfAborted(); return value; }
   finally { signal.removeEventListener('abort', cancel); }
 }
-function implants(data: unknown): CloneImplant[] {
+function implants(data: unknown, labels: Map<number, CloneImplant>): CloneImplant[] {
   // These are type occurrences, not item identities. The schema does not promise
   // uniqueness; preserving repeated types avoids inventing a deduplicated count.
   if (!Array.isArray(data) || data.length > 64) return invalid();
   return data.map(typeId => {
     if (!integer(typeId)) return invalid();
+    const cached = labels.get(typeId);
+    if (cached) return { ...cached };
     const item = findPublishedManufacturingItem(typeId);
-    const safeName = item && typeof item.name === 'string' && item.name.length > 0 && item.name.length <= 512 && item.name.trim() === item.name && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(item.name);
-    return { typeId, name: safeName ? item.name : `Type ${typeId}`, mapped: Boolean(safeName) };
+    const safeName = item && typeof item.name === 'string' && item.name.length > 0 && item.name.length <= 512 && item.name.trim() === item.name && isOverviewText(item.name);
+    const label = { typeId, name: safeName ? item.name : `Type ${typeId}`, mapped: Boolean(safeName) };
+    labels.set(typeId, label);
+    return label;
   });
 }
-function activeImplants(data: unknown): ActiveImplantsData {
-  const rows = implants(data);
+function activeImplants(data: unknown, labels: Map<number, CloneImplant>): ActiveImplantsData {
+  const rows = implants(data, labels);
   return { implantCount: rows.length, unmappedImplants: rows.filter(row => !row.mapped).length, implants: rows };
 }
 function locationType(value: unknown): 'station' | 'structure' {
   return value === 'station' || value === 'structure' ? value : invalid();
 }
-function jumpClones(data: unknown, received: number): JumpClonesData {
+function jumpClones(data: unknown, received: number, labels: Map<number, CloneImplant>): JumpClonesData {
   if (!record(data) || !Array.isArray(data.jump_clones) || data.jump_clones.length > 100) return invalid();
   let homeLocation: JumpClonesData['homeLocation'] = null;
   // The dated schema makes both home-location fields optional, even when the
@@ -112,7 +116,7 @@ function jumpClones(data: unknown, received: number): JumpClonesData {
   const clones = data.jump_clones.map((row, index) => {
     if (!record(row) || !integer(row.jump_clone_id) || seen.has(row.jump_clone_id) || !integer(row.location_id)) return invalid();
     seen.add(row.jump_clone_id);
-    return { row: index + 1, locationId: row.location_id, locationType: locationType(row.location_type), implants: implants(row.implants) };
+    return { row: index + 1, locationId: row.location_id, locationType: locationType(row.location_type), implants: implants(row.implants, labels) };
   });
   return {
     homeLocation, lastCloneJumpAt: optionalDate(data, 'last_clone_jump_date', received), lastHomeStationChangeAt: optionalDate(data, 'last_station_change_date', received),
@@ -146,6 +150,7 @@ export function createCloneAnalyticsReader(dependencies: Dependencies) {
       message: 'One selected connected character. Active implants and stored jump clones are independent ESI snapshots with separate freshness. They are not combined into a single inventory or synchronized history. Nothing is saved.',
       clones: blank(scopes.clones, 'unavailable', 'Load clones and implants explicitly.'), implants: blank(scopes.implants, 'unavailable', 'Load clones and implants explicitly.'),
     };
+    const labels = new Map<number, CloneImplant>();
     let blocked = '', discard = false;
     const cancelled = 'The request was cancelled or reached its time limit. Load again to retry.';
     for (const key of ['clones', 'implants'] as const) {
@@ -164,8 +169,8 @@ export function createCloneAnalyticsReader(dependencies: Dependencies) {
         const retrievedAt = date(response.retrievedAt), received = Date.parse(retrievedAt);
         if (received > now() + 60000) invalid();
         const metadata = { status: 'ready' as const, scope: scopes[key], message: notes[key], retrievedAt, cacheExpires: expiry(response, received), freshness: 'unknown' as const };
-        if (key === 'clones') result.clones = { ...metadata, data: jumpClones(response.data, received) };
-        else result.implants = { ...metadata, data: activeImplants(response.data) };
+        if (key === 'clones') result.clones = { ...metadata, data: jumpClones(response.data, received, labels) };
+        else result.implants = { ...metadata, data: activeImplants(response.data, labels) };
       } catch (error) {
         let status: CloneAnalyticsStatus = 'unavailable', message: string;
         if (signal.aborted || now() >= deadlineAt) { blocked = message = cancelled; discard = true; }

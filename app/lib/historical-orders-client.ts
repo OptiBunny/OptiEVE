@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { isOverviewText } from './overview-summary';
 import type { HistoricalOrders, HistoricalOrdersArgs } from './historical-orders-types';
 
 const bytesLimit = 4 * 1024 * 1024;
@@ -30,7 +31,7 @@ const schema = z.strictObject({
   orders: z.array(z.strictObject({ row: id.max(5000), typeId: id, side: z.enum(['buy','sell']), state: z.enum(['cancelled','expired','other']),
     issuedAt: stamp, unitPriceISK: price, originalQuantity: count, remainingQuantity: count })).max(5000),
   types: z.array(z.strictObject({ typeId: id, name: z.string().min(1).max(128).refine(v =>
-    v.trim() === v && !/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(v)), mapped: z.boolean() })).max(5000),
+    v.trim() === v && isOverviewText(v)), mapped: z.boolean() })).max(5000),
   limitations: z.array(text).max(20),
 });
 const invalid = () => new ConnectionResponseError('Historical orders could not be verified. Load the page again.');

@@ -29,7 +29,7 @@ export const manufacturingIndustryCostsInputSchema = { type: 'object', required:
 export const manufacturingStationQuoteInputSchema = { type: 'object', required: ['regionId', 'typeId', 'stationId', 'quantity', 'side', 'excludeOrderIds', 'ownOrdersComplete'], properties: { regionId: idSchema, typeId: idSchema, stationId: idSchema, quantity: quantitySchema, side: { type: 'string', enum: ['buy_materials', 'sell_output'] }, excludeOrderIds: { type: 'array', maxItems: 2000, uniqueItems: true, items: idSchema }, ownOrdersComplete: { type: 'boolean' }, maxPages: { type: 'integer', minimum: 1, maximum: 20, default: 4 } }, additionalProperties: false };
 export type ManufacturingQuoteInput = { regionId: number; typeId: number; stationId: number; quantity: number; side: 'buy_materials' | 'sell_output'; excludeOrderIds: number[]; ownOrdersComplete: boolean; maxPages?: number };
 export type ManufacturingPublicSource = { url: string; retrievedAt: string; cacheExpires: string | null; lastModified: string | null; cacheControl: string | null };
-type Dependencies = { fetch?: typeof fetch; now?: () => number };
+type Dependencies = { fetch?: typeof fetch; now?: () => number; retainBooks?: boolean; firstLevelOnly?: boolean };
 type Options = { signal?: AbortSignal };
 type PublicResponse = { data: unknown; source: ManufacturingPublicSource; pages: number | null };
 type Order = { id: number; type: number; station: number; system: number; buy: boolean; quantity: number; minimum: number; price: bigint; issued: number; expires: number };
@@ -101,7 +101,10 @@ function cacheDirectives(control: string): string[] | null {
 }
 function sourceHeaders(url: string, headers: Headers, requestedAt: number, receivedAt: number, retrievedAt: number): ManufacturingPublicSource {
   const expires = headerDate(headers.get('expires'), receivedAt), date = headerDate(headers.get('date'), receivedAt);
-  const control = headers.get('cache-control'), cleanControl = control && control.length <= 256 && !/[\x00-\x1f\x7f]/.test(control) ? control : null;
+  const control = headers.get('cache-control');
+  // Header values are byte strings. Ignore an unusable directive field as
+  // display text and as evidence for a freshness deadline, even with Expires.
+  const cleanControl = control && control.length <= 256 && control.trim() && /^[\x20-\x7e\xa0-\xff]+$/.test(control) ? control : null;
   const directives = cacheDirectives(cleanControl ?? '');
   const ageText = headers.get('age'), age = ageText === null ? 0 : /^\d+$/.test(ageText) ? Number(ageText) : NaN;
   const maxAgeDirective = directives?.map(directive => /^\s*max-age(?=\s*(?:=|$))([\s\S]*)$/i.exec(directive)).find(Boolean);
@@ -113,7 +116,7 @@ function sourceHeaders(url: string, headers: Headers, requestedAt: number, recei
   let finalExpiry = expiry === null ? cacheExpiry : cacheExpiry === null ? expiry : Math.min(expiry, cacheExpiry);
   if (directives === null || receivedAt < requestedAt || retrievedAt < receivedAt) finalExpiry = null;
   else if (directives.some(directive => /^\s*(?:no-cache|no-store)\s*$/i.test(directive))) finalExpiry = receivedAt;
-  else if (control !== null && (control.length > 256 || /[\x00-\x1f\x7f]/.test(control)) || !integer(age, 0, 604800) || maxAgeDirective && cacheExpiry === null) finalExpiry = null;
+  else if (control && cleanControl === null || !integer(age, 0, 604800) || maxAgeDirective && cacheExpiry === null) finalExpiry = null;
   const modified = headerDate(headers.get('last-modified'), receivedAt);
   const normalizedExpiry = finalExpiry === null ? null : new Date(finalExpiry).toISOString();
   return { url, retrievedAt: new Date(retrievedAt).toISOString(), cacheExpires: normalizedExpiry?.length === 24 ? normalizedExpiry : null, lastModified: modified === null ? null : new Date(modified).toISOString(), cacheControl: cleanControl };
@@ -221,6 +224,8 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
       for (let page = 1; page <= args.maxPages; page++) {
         const response = await get(`/markets/${args.regionId}/orders?type_id=${args.typeId}&order_type=${args.side === 'buy_materials' ? 'sell' : 'buy'}&page=${page}`, signal);
         if (!Array.isArray(response.data) || response.data.length > 10000 || orders.length + response.data.length > 20000) return fail('The selected market book exceeded the safe record limit.');
+        if (!response.data.length && response.pages !== null && response.pages > 1)
+          return fail('The regional order book returned an empty page in a multi-page result. Refresh the quote.');
         sources.push(response.source); pagesRead++;
         const modified = response.source.lastModified;
         if (modified !== null && lastModified !== null && modified !== lastModified) changed = true;
@@ -239,20 +244,38 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
       }
       return { orders, sources, pagesRead, pages, complete: pages !== null && pagesRead === pages && !changed, changed };
     })());
-    const result = await bookCache.get(key)!; signal.throwIfAborted(); return result;
+    // A one-pass supply refresh reads many distinct books. Retain the shared
+    // station check without keeping every regional order in memory at once.
+    const pending = bookCache.get(key)!;
+    if (dependencies.retainBooks === false) bookCache.delete(key);
+    const result = await pending; signal.throwIfAborted(); return result;
   }
   async function quote(input: unknown, options: Options = {}) {
     const args = quoteInput(input), signal = signalFor(options);
     const location = await station(args.regionId, args.stationId, signal), snapshot = await book(args, signal); signal.throwIfAborted();
     const completedAt = now(), latestBookEvaluation = evaluatedThrough(snapshot, completedAt), excluded = new Set(args.excludeOrderIds); let excludedOwnedOrders = 0, expiredOrders = 0;
-    const candidates = snapshot.orders.filter(order => {
-      if (order.station !== args.stationId) return false;
+    const compare = (a: Order, b: Order) => a.price === b.price ? a.issued - b.issued || a.id - b.id :
+      (a.price < b.price ? -1 : 1) * (args.side === 'buy_materials' ? 1 : -1);
+    const candidates: Order[] = [];
+    let minimumSkippedOrders = 0, omittedDepth = false;
+    for (const order of snapshot.orders) {
+      if (order.station !== args.stationId) continue;
       if (order.system !== location.system) return fail();
-      if (excluded.has(order.id)) { excludedOwnedOrders++; return false; }
-      if (order.expires <= latestBookEvaluation || order.issued > completedAt) { expiredOrders++; return false; }
-      return order.quantity > 0;
-    }).sort((a, b) => a.price === b.price ? a.issued - b.issued || a.id - b.id : (a.price < b.price ? -1 : 1) * (args.side === 'buy_materials' ? 1 : -1));
-    let remaining = args.quantity, gross = 0n, minimumSkippedOrders = 0, allocationLimitReached = false, earliestAllocatedExpiry: number | null = null;
+      if (excluded.has(order.id)) { excludedOwnedOrders++; continue; }
+      if (order.expires <= latestBookEvaluation || order.issued > completedAt) { expiredOrders++; continue; }
+      if (!order.quantity) continue;
+      if (!dependencies.firstLevelOnly) { candidates.push(order); continue; }
+      // Supply Manager needs one competitive price. Still check every
+      // page and order, but do not allocate depth or inherit its expiry.
+      if (order.minimum > args.quantity) { minimumSkippedOrders++; continue; }
+      if (candidates.length) {
+        omittedDepth = true;
+        if (compare(order, candidates[0]) >= 0) continue;
+      }
+      candidates[0] = order;
+    }
+    if (!dependencies.firstLevelOnly) candidates.sort(compare);
+    let remaining = args.quantity, gross = 0n, allocationLimitReached = false, earliestAllocatedExpiry: number | null = null;
     const priceLevels: { priceISK: string; quantity: number; minimumFill: number }[] = [];
     for (const order of candidates) {
       if (!remaining) break;
@@ -263,6 +286,7 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
       earliestAllocatedExpiry = earliestAllocatedExpiry === null ? order.expires : Math.min(earliestAllocatedExpiry, order.expires);
       gross += order.price * BigInt(quantity); remaining -= quantity;
     }
+    if (remaining && omittedDepth) allocationLimitReached = true;
     const sources = [...location.sources, ...snapshot.sources];
     const filled = args.quantity - remaining, sourceFreshness = freshness(sources, completedAt), completePages = snapshot.complete;
     const coverage: 'complete' | 'partial' | 'unknown' = completePages && remaining === 0 ? 'complete' : snapshot.pages === null || snapshot.changed ? 'unknown' : 'partial';
@@ -357,7 +381,14 @@ export function createManufacturingMarketReader(dependencies: Dependencies = {})
     signal.throwIfAborted();
     return { prices: selected.map(typeId => ({ typeId, averagePrice: found.get(typeId) ?? null })), returnedTypes: response.data.length, source: response.source };
   }
-  return { quote, history, costs, referencePrices };
+  // Physical stock sites may be in different regions and need no market.
+  async function stockStation(stationId: number, options: Options = {}) {
+    if (!integer(stationId, 1)) return fail();
+    const response = await get(`/universe/stations/${stationId}`, signalFor(options));
+    if (!record(response.data) || response.data.station_id !== stationId || !integer(response.data.system_id, 1)) return fail();
+    return { ...response.source, solarSystemId: response.data.system_id };
+  }
+  return { quote, history, costs, referencePrices, stockStation };
 }
 export const readManufacturingStationQuote = (input: unknown, options?: Options) => createManufacturingMarketReader().quote(input, options);
 export const readManufacturingMarketHistory = (input: unknown, options?: Options) => createManufacturingMarketReader().history(input, options);

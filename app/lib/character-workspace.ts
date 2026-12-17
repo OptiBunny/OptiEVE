@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData, readPublicNames } from './eve';
-import { analyticsCacheFreshness, OverviewDataError, overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, OverviewDataError, isOverviewText, overviewDate } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { CharacterWorkspace, CharacterWorkspaceColumn, CharacterWorkspaceLabels, CharacterWorkspaceMetric, CharacterWorkspaceRequest, CharacterWorkspaceRow } from './character-workspace-types';
 
@@ -27,7 +27,7 @@ type Dependencies = {
   publicNames?: (ids: number[], signal?: AbortSignal) => Promise<unknown>;
   now?: () => number;
 };
-type Table = Pick<CharacterWorkspace, 'metrics' | 'columns' | 'rows' | 'coverage' | 'message' | 'next'>;
+type Table = Pick<CharacterWorkspace, 'metrics' | 'columns' | 'rows' | 'coverage' | 'message' | 'next' | 'recovery'>;
 type UnpagedRequest = Exclude<CharacterWorkspaceRequest, { view: 'faction_warfare' } | { view: 'blueprints' } | { view: 'mining' }>;
 type BlueprintRequest = Extract<CharacterWorkspaceRequest, { view: 'blueprints' }>;
 type MiningRequest = Extract<CharacterWorkspaceRequest, { view: 'mining' }>;
@@ -58,8 +58,8 @@ function args(value: unknown): CharacterWorkspaceRequest {
   return sliced ? { characterId: value.characterId, view: value.view as 'standings' | 'loyalty_points' | 'research' | 'planets', offset: (value.offset as number | undefined) ?? 0, ...names } : { characterId: value.characterId, view: 'faction_warfare' };
 }
 
-function blank(selected: CharacterWorkspaceRequest, now: number, status: CharacterWorkspace['status'], message: string): CharacterWorkspace {
-  return { view: selected.view, characterId: selected.characterId, generatedAt: new Date(now).toISOString(), status, coverage: 'unavailable', message, scope: scopes[selected.view], retrievedAt: null, cacheExpires: null, metrics: [], columns: [], rows: [], next: null };
+function blank(selected: CharacterWorkspaceRequest, now: number, status: CharacterWorkspace['status'], message: string, recovery?: CharacterWorkspace['recovery']): CharacterWorkspace {
+  return { view: selected.view, characterId: selected.characterId, generatedAt: new Date(now).toISOString(), status, coverage: 'unavailable', message, scope: scopes[selected.view], retrievedAt: null, cacheExpires: null, metrics: [], columns: [], rows: [], next: null, ...(recovery && { recovery }) };
 }
 
 function list(value: unknown, idKey: string): Record<string, unknown>[] {
@@ -73,7 +73,7 @@ function list(value: unknown, idKey: string): Record<string, unknown>[] {
 }
 function slice(selected: UnpagedRequest, all: CharacterWorkspaceRow[], metrics: CharacterWorkspaceMetric[], columns: CharacterWorkspaceColumn[], message: string): Table {
   const offset = selected.offset ?? 0;
-  if (offset && offset >= all.length) return { metrics: [], columns, rows: [], next: null, coverage: 'unknown', message: 'This slice is no longer available. The provider response may have changed; reload the first batch. ' + (selected.view === 'research' || selected.view === 'planets' ? 'No missing value is assumed.' : 'No balance or standing is assumed.') };
+  if (offset && offset >= all.length) return { metrics: [], columns, rows: [], next: null, coverage: 'unknown', recovery: 'first_batch', message: 'This slice is no longer available. The provider response may have changed; reload the first batch. ' + (selected.view === 'research' || selected.view === 'planets' ? 'No missing value is assumed.' : 'No balance or standing is assumed.') };
   const rows = all.slice(offset, offset + 100), more = offset + rows.length < all.length;
   return { metrics, columns, rows, next: more ? { ...selected, offset: offset + 100 } : null, coverage: offset === 0 && !more ? 'complete' : 'partial', message: `${message} Summary counts cover the ${all.length} entries in this ESI response; this table shows ${rows.length}${all.length ? ` from positions ${offset + 1}–${offset + rows.length}` : ''}. Each batch rereads the current response, so changes may overlap or omit entries between batches. This is not a saved history.` };
 }
@@ -113,7 +113,7 @@ function blueprints(selected: BlueprintRequest, data: unknown, pagination: unkno
     return { id: String(row.item_id), cells: { item: row.item_id as number, type: row.type_id, kind, units: row.quantity < 0 ? 1 : row.quantity, materialEfficiency: row.material_efficiency, timeEfficiency: row.time_efficiency, runs: row.quantity === -2 ? row.runs : 'Unlimited (original)', location: row.location_id, flag: row.location_flag } };
   }).sort((a, b) => a.cells.item - b.cells.item);
   const columns: CharacterWorkspaceColumn[] = [{ key: 'item', label: 'Blueprint item ID' }, { key: 'type', label: 'Blueprint type ID' }, { key: 'kind', label: 'Blueprint kind' }, { key: 'units', label: 'Blueprint units', unit: 'count' }, { key: 'materialEfficiency', label: 'Material efficiency', unit: 'count' }, { key: 'timeEfficiency', label: 'Time efficiency', unit: 'count' }, { key: 'runs', label: 'Copy runs remaining / original' }, { key: 'location', label: 'Location ID' }, { key: 'flag', label: 'Location flag' }];
-  if (offset && offset >= all.length) return { metrics: [], columns, rows: [], next: null, coverage: 'unknown', message: 'This blueprint slice is no longer available. The provider page may have changed; reload its first batch. No blueprint quantity is assumed.' };
+  if (offset && offset >= all.length) return { metrics: [], columns, rows: [], next: null, coverage: 'unknown', recovery: 'first_batch', message: 'This blueprint slice is no longer available. The provider page may have changed; reload its first batch. No blueprint quantity is assumed.' };
   const rows = all.slice(offset, offset + 100), moreInPage = offset + rows.length < all.length;
   const next = moreInPage ? { ...selected, page, offset: offset + 100 } : expectedNext ? { ...selected, page: expectedNext, offset: 0 } : null;
   const complete = page === 1 && pages === 1 && offset === 0 && !next;
@@ -137,7 +137,7 @@ function mining(selected: MiningRequest, data: unknown, pagination: unknown): Ta
     return { id, cells: { date: row.date, type: row.type_id, system: row.solar_system_id, quantity: row.quantity } };
   }).sort((a, b) => b.cells.date.localeCompare(a.cells.date) || a.cells.type - b.cells.type || a.cells.system - b.cells.system);
   const columns: CharacterWorkspaceColumn[] = [{ key: 'date', label: 'Date (UTC)' }, { key: 'type', label: 'Type ID' }, { key: 'system', label: 'Solar system ID' }, { key: 'quantity', label: 'Quantity', unit: 'count' }];
-  if (offset && offset >= all.length) return { metrics: [], columns, rows: [], next: null, coverage: 'unknown', message: 'This mining slice is no longer available. The provider page may have changed; reload its first batch. No missing mining quantity is assumed.' };
+  if (offset && offset >= all.length) return { metrics: [], columns, rows: [], next: null, coverage: 'unknown', recovery: 'first_batch', message: 'This mining slice is no longer available. The provider page may have changed; reload its first batch. No missing mining quantity is assumed.' };
   const rows = all.slice(offset, offset + 100), moreInPage = offset + rows.length < all.length;
   const next = moreInPage ? { ...selected, page, offset: offset + 100 } : expectedNext ? { ...selected, page: expectedNext, offset: 0 } : null;
   const complete = page === 1 && pages === 1 && offset === 0 && !next;
@@ -204,7 +204,7 @@ async function publicLabels(selected: CharacterWorkspaceRequest, rendered: Table
     const seen = new Set<number>();
     const names: CharacterWorkspaceLabels['names'] = result.data.map(item => {
       if (!record(item) || !integer(item.id, 1) || seen.has(item.id) || !expected.has(item.id) || item.category !== expected.get(item.id) ||
-          typeof item.name !== 'string' || !item.name.trim() || item.name.length > 512 || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(item.name)) return invalid();
+          typeof item.name !== 'string' || !item.name.trim() || item.name.length > 512 || !isOverviewText(item.name)) return invalid();
       seen.add(item.id);
       return { id: item.id, category: expected.get(item.id)!, name: item.name.trim() };
     });
@@ -225,7 +225,7 @@ export function createCharacterWorkspaceReader(dependencies: Dependencies) {
     const connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId);
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     signal.throwIfAborted();
-    if (!connection.scopes.includes(scopes[selected.view])) return blank(selected, now(), 'needs_permission', 'This character has not granted the required read permission. Explicitly choose character read access and authorize again; existing grants are not changed automatically.');
+    if (!connection.scopes.includes(scopes[selected.view])) return blank(selected, now(), 'needs_permission', 'This character has not granted the required read permission. Explicitly choose character read access and authorize again; existing grants are not changed automatically.', 'review_access');
     try {
       const result = await abortable(() => dependencies.character(user, { characterId: selected.characterId, dataset: selected.view, ...(selected.view === 'blueprints' || selected.view === 'mining' ? { parameters: { page: selected.page ?? 1 } } : {}) }, signal), signal);
       signal.throwIfAborted();
@@ -247,12 +247,13 @@ export function createCharacterWorkspaceReader(dependencies: Dependencies) {
       }
       return { ...blank(selected, completedAt, rendered.coverage === 'complete' && freshness === 'fresh' ? 'ready' : 'partial', rendered.message), ...rendered, ...(labels ? { labels } : {}), retrievedAt, cacheExpires, message: rendered.message + (freshness === 'unknown' ? ' This response has unknown cache freshness; refresh before relying on it.' : freshness === 'stale' ? ' This response has reached its reported cache expiry; refresh before relying on it.' : '') };
     } catch (error) {
-      if (signal.aborted) return blank(selected, now(), 'unavailable', 'The request was cancelled or reached its time limit. Load the view again to retry.');
-      if (error instanceof EveError && error.status === 403) return blank(selected, now(), 'unavailable', 'EVE denied this read. Check this character’s granted read permission. No additional access is requested automatically.');
-      if (error instanceof EveError && error.status === 429) return blank(selected, now(), 'unavailable', 'EVE is rate limiting requests. Wait before loading the view again. No automatic retry was made.');
-      if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selected, now(), 'unavailable', 'The connection changed or its authorization expired. Reload connection status and reconnect if needed.');
-      if (selected.view === 'faction_warfare' && error instanceof EveError && error.upstreamStatus === 404) return blank(selected, now(), 'unavailable', 'EVE did not return faction-warfare statistics. This response does not establish enrollment status; load the view again later.');
-      return blank(selected, now(), 'error', error instanceof OverviewDataError ? 'EVE returned data that could not be displayed safely. No missing standing, balance or statistic is assumed to be zero.' : 'This EVE read could not be loaded. Try again; no missing standing, balance or statistic is assumed to be zero.');
+      if (signal.aborted) return blank(selected, now(), 'unavailable', 'The request was cancelled or reached its time limit. Load the view again to retry.', 'retry');
+      if (error instanceof EveError && error.status === 403) return blank(selected, now(), 'unavailable', 'EVE denied this read. Check this character’s granted read permission. No additional access is requested automatically.', 'review_access');
+      if (error instanceof EveError && error.status === 429) return blank(selected, now(), 'unavailable', 'EVE is rate limiting requests. Wait before loading the view again. No automatic retry was made.', 'retry');
+      if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selected, now(), 'unavailable', 'The connection changed or its authorization expired. Reload connection status and reconnect if needed.', 'first_batch');
+      if (selected.view === 'faction_warfare' && error instanceof EveError && error.upstreamStatus === 404) return blank(selected, now(), 'unavailable', 'EVE did not return faction-warfare statistics. This response does not establish enrollment status; load the view again later.', 'retry');
+      const retryable = !(error instanceof OverviewDataError) && (!(error instanceof EveError) || error.status === 408 || error.status >= 500);
+      return blank(selected, now(), 'error', error instanceof OverviewDataError ? 'EVE returned data that could not be displayed safely. No missing standing, balance or statistic is assumed to be zero.' : 'This EVE read could not be loaded. Try again; no missing standing, balance or statistic is assumed to be zero.', retryable ? 'retry' : 'first_batch');
     }
   };
 }

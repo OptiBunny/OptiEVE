@@ -39,13 +39,15 @@ export function assessmentContext(input: Extract<ManufacturingRequest, { operati
 function card(value: unknown, expected: Pick<ManufacturingJob, 'key' | 'blueprintTypeId' | 'plan'>): ManufacturingCard {
   const row = object(value);
   if (row.key !== expected.key || row.blueprintTypeId !== expected.blueprintTypeId || row.runs !== expected.plan.runs) return fail();
+  const quoteValidUntil = optionalDate(row.quoteValidUntil);
+  if (quoteValidUntil !== null && (quoteValidUntil.length !== 24 || new Date(quoteValidUntil).toISOString() !== quoteValidUntil)) return fail();
   const materials = array(row.materials, 12).map(value => { const m = object(value); return { typeId: identifier(m.typeId), name: text(m.name), requiredQuantity: number(m.requiredQuantity), ownedQuantity: nullableNumber(m.ownedQuantity), usedQuantity: nullableNumber(m.usedQuantity), missingQuantity: nullableNumber(m.missingQuantity), buyISK: money(m.buyISK) }; });
   if (new Set(materials.map(item => item.typeId)).size !== materials.length) return fail();
   for (const material of materials) if (material.usedQuantity !== null && material.missingQuantity !== null && material.usedQuantity + material.missingQuantity !== material.requiredQuantity || material.usedQuantity !== null && material.ownedQuantity !== null && material.usedQuantity > material.ownedQuantity) return fail();
   return {
     key: expected.key, blueprintTypeId: expected.blueprintTypeId, name: text(row.name), productName: text(row.productName), runs: number(row.runs, 1, 1e6), outputQuantity: number(row.outputQuantity, 1),
     readiness: readiness(row.readiness), availableWalletISK: money(row.availableWalletISK), cashRequiredISK: money(row.cashRequiredISK), economicCostISK: money(row.economicCostISK), profitISK: money(row.profitISK, true), listedProfitISK: money(row.listedProfitISK, true), affordable: nullableBoolean(row.affordable),
-    recipeCurrent: boolean(row.recipeCurrent), stockCoverage: text(row.stockCoverage), ownOrdersComplete: boolean(row.ownOrdersComplete), materials, reasons: strings(row.reasons),
+    recipeCurrent: boolean(row.recipeCurrent), stockCoverage: text(row.stockCoverage), ownOrdersComplete: boolean(row.ownOrdersComplete), quoteValidUntil, materials, reasons: strings(row.reasons),
     freshness: array(row.freshness, 128).map(value => { const source = object(value); return { label: text(source.label, 128), status: choice(source.status, ['fresh', 'stale', 'unknown']), cacheExpires: optionalDate(source.cacheExpires) }; }),
   };
 }

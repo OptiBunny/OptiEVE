@@ -17,6 +17,7 @@ export type ContractsAnalytics = {
   corporationId: number | null;
   generatedAt: string;
   status: 'ready' | 'partial' | 'needs_permission' | 'unavailable' | 'error';
+  recovery?: 'retry' | 'review_access';
   message: string;
   scope: string;
   coverage: {

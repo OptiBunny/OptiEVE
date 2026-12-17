@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { callbackError, connectionAccessPreset, connectionRequest, connectionStatus, ConnectionResponseError, reconnectAuthorization, reconnectReviewIsCurrent, reviewReconnect, selectedConnectionScopes, signInUrl, type ConnectionStatus, type ReconnectReview } from './lib/connection-client';
 import OverviewPanel from './overview-panel';
+import type { TripWriteState } from './supply-panel';
 import { overviewDestination, type OverviewShortcut, type OverviewDestination } from './lib/overview-navigation';
 type OverviewHandoff = { shortcut: OverviewShortcut; target: OverviewDestination; context: string; generation: number };
 import WorkspaceNavigation, { type WorkspaceDestination } from './workspace-navigation';
@@ -10,7 +11,7 @@ import {
   CharacterPanel, CloneAnalyticsPanel, ContactsAnalyticsPanel,
   ContractsAnalyticsPanel, CorporationPanel, HistoricalOrdersPanel,
   IndustryAnalyticsPanel, InventoryAnalyticsPanel, MailAnalyticsPanel,
-  ManufacturingPanel, MarketHistoryPanel, MarketTransactionsPanel,
+  ManufacturingPanel, SupplyPanel, MarketHistoryPanel, MarketTransactionsPanel,
   NotificationsAnalyticsPanel, OrderAnalyticsPanel, PersonalFreelancePanel,
   SavedFittingsPanel, WalletAnalyticsPanel, WalletHistoryPanel,
 } from './workspace-panels';
@@ -65,6 +66,9 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
  const [statusLoading,setStatusLoading]=useState(!preview),[statusError,setStatusError]=useState(''),[signedOut,setSignedOut]=useState(false);
  const disconnectScope=desktop?'this desktop profile':'this hosted instance';
  const [disconnectId,setDisconnectId]=useState<number|null>(null);
+ // Only explicit trip writes survive workspace navigation. Do not retain a
+ // stock snapshot, profile or plan when the Supply Manager panel unmounts.
+ const [tripWrites,setTripWrites]=useState<TripWriteState[]>([]);
  const [tab,setTab]=useState<WorkspaceDestination>('overview');
  const [handoff,setHandoff]=useState<OverviewHandoff|null>(null);
  const [navigationRevision,setNavigationRevision]=useState(0);
@@ -132,11 +136,14 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
     throw new ConnectionResponseError('The dashboard and EVE registration addresses disagree. Open the configured Site or correct EVE_SITE_ORIGIN on this Site, then try again.');
    }
    setStatus(value);
+   // A new connection status can represent a new session, even for the same pilot.
+   setTripWrites(writes=>writes.filter(entry=>!('confirmation' in entry)&&value.characters.some(c=>
+    c.characterId===entry.action.characterId&&c.corporationId===entry.action.corporationId)));
    setClientId(value.clientId||'');
    setReconnectReview(current=>current&&reconnectReviewIsCurrent(value,current)?current:null);
    return true;
   }
-  catch(e){if(sequence!==requestSequence.current)return false;setStatus(null);setReconnectReview(null);setStatusError((e as Error).message);setSignedOut(e instanceof ConnectionResponseError&&e.status===401);return false;}
+  catch(e){if(sequence!==requestSequence.current)return false;setStatus(null);setReconnectReview(null);setStatusError((e as Error).message);const signedOut=e instanceof ConnectionResponseError&&e.status===401;if(signedOut)setTripWrites([]);setSignedOut(signedOut);return false;}
   finally{if(sequence===requestSequence.current)setStatusLoading(false);}
  },[desktop]);
  const invalidateStatusRequests=useCallback(()=>{requestSequence.current++;navigationEpoch.current++;navigationState.current.ready=false;},[]);
@@ -205,7 +212,8 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
   setError('');
   try {
    await connectionRequest('disconnect',{characterId:id,confirmEraseHistory:true});
-   setNotice(`Removed the connection and saved wallet history and cancelled your pending sign-ins in ${disconnectScope} only. You can revoke the grant on EVE’s Authorized Applications page.`);
+   setTripWrites(writes=>writes.filter(({action})=>action.characterId!==id));
+   setNotice(`Disconnected this character and permanently erased their saved wallet history, supply profiles and pending trips in ${disconnectScope} only. Your pending sign-ins here were cancelled. You can revoke the grant on EVE’s Authorized Applications page.`);
    await reload();
   } catch (e) {
    setError((e as Error).message);
@@ -228,9 +236,10 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
  const scopes=reconnectReview?.scopes??(status&&validSelection?selectedConnectionScopes(status,selection):[]);
  // Share the empty workspaces without fabricating a client ID, grants or callback.
  const workspace=preview==='signed-in'?emptyWorkspace:status;
- return <main className="shell">
+ const dispatch = tab === 'supply' && interactive && preview !== 'signed-out';
+ return <main className={dispatch ? 'shell dispatch-shell' : 'shell'}>
   <header><div className="brand"><span className="mark">O</span><span>Opti<span className="muted">EVE</span></span></div><span className="badge">{preview?'LOCAL PREVIEW':desktop?'DESKTOP · READ ONLY':'PRIVATE · READ ONLY'}</span></header>
-  <section className="hero">
+  {!dispatch && <section className="hero">
    <p className="eyebrow">{preview?'SYNTHETIC DATA':desktop?'SAVED ON THIS PC':'YOUR OPERATIONS, CONNECTED'}</p>
    <h1>Your EVE operations,<br/>at a glance.</h1>
    <p className="intro">{preview==='signed-out'?'Try the manufacturing demo or use a mock sign-in to explore the dashboard. No account is required.':preview?'Signed in locally with a sample identity. Explore the empty workspaces or try a manufacturing job with sample data.':desktop?'Explore the demo offline or connect a character to review your finances, training and industry. Portable saves history in its Data folder. Setup uses your Windows profile.':'A private overview of your finances, training and work in progress. Connect your characters and bring the details into the conversation.'}</p>
@@ -240,7 +249,7 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
     {status&&!statusLoading&&!status.characters.length&&tab!=='connections'&&<button type="button" className="button primary" onClick={()=>selectTab('connections')}>Connect a character</button>}
     <a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a>
    </div>
-  </section>
+  </section>}
   {waiting&&desktop&&<div className="notice">
    <span role="status" id="browser-step">{cancelling?'Cancelling sign-in…':'Finish EVE sign-in in your browser, then return here.'}</span>{' '}
    <button ref={cancelSignInButton} type="button" className="small" aria-disabled={cancelling} aria-describedby="browser-step" onClick={()=>void cancelSignIn()}>Cancel sign-in</button>
@@ -269,11 +278,12 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
   {tab==='blueprints'&&workspace&&!statusLoading&&<BlueprintAnalyticsPanel key={'blueprints-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
   {tab==='inventory'&&workspace&&!statusLoading&&<InventoryAnalyticsPanel key={'inventory-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
   {tab==='jobs'&&workspace&&!statusLoading&&handoffIsCurrent&&<IndustryAnalyticsPanel key={'jobs-'+JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} initialEntity={seed?.target.entity} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
-  {tab==='wallet'&&workspace&&!statusLoading&&handoffIsCurrent&&<div key={'wallet-'+JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')}><WalletAnalyticsPanel initialCharacterId={seed?.shortcut.characterId} characters={workspace.characters} openConnections={()=>selectTab('connections')}/><WalletHistoryPanel initialCharacterId={seed?.shortcut.characterId} characters={workspace.characters} openConnections={()=>selectTab('connections')}/></div>}
+  {tab==='wallet'&&workspace&&!statusLoading&&handoffIsCurrent&&<div key={'wallet-'+JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')}><WalletAnalyticsPanel initialCharacterId={seed?.shortcut.characterId} characters={workspace.characters} openConnections={()=>selectTab('connections')}/><WalletHistoryPanel refreshConnections={()=>void reload()} initialCharacterId={seed?.shortcut.characterId} characters={workspace.characters} openConnections={()=>selectTab('connections')}/></div>}
   {tab==='overview'&&workspace&&!statusLoading&&<OverviewPanel onOpenSection={navigationReady?openOverviewSection:undefined} key={JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
   {tab==='corporation'&&workspace&&!statusLoading&&handoffIsCurrent&&<CorporationPanel key={JSON.stringify(workspace.characters)+(seed?':'+seed.generation:'')} initialCharacterId={seed?.shortcut.characterId} initialView={seed?.target.corporationView} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
   {tab==='reputation'&&workspace&&!statusLoading&&<CharacterPanel key={'reputation-'+JSON.stringify(workspace.characters)} mode="reputation" characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
   {tab==='industry'&&workspace&&!statusLoading&&<CharacterPanel key={'industry-'+JSON.stringify(workspace.characters)} mode="industry" characters={workspace.characters} openConnections={()=>selectTab('connections')}/> }
+  {tab==='supply'&&workspace&&!statusLoading&&<SupplyPanel demo={!!preview} key={'supply-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')} writes={tripWrites} setWrites={setTripWrites}/>}
   {tab==='manufacturing'&&workspace&&!statusLoading&&<ManufacturingPanel demo={!!preview} key={'manufacturing-'+JSON.stringify(workspace.characters)} characters={workspace.characters} openConnections={()=>selectTab('connections')}/>}
   {tab!=='connections'&&statusLoading&&<p className="overview-state" role="status">Loading connection status…</p>}
   {preview&&(tab==='connections'||tab==='marketHistory')&&<section className="panel overview-empty">
@@ -306,7 +316,7 @@ export default function ConnectionPanel({desktop,preview}:ConnectionPanelProps={
    <button ref={startSignInButton} className="button primary" onClick={connect} disabled={busy||statusLoading||!clientId.trim()||!status||!scopes.length||(!reconnectReview&&!validSelection)}>{busy?'Working…':'Continue to EVE sign-in →'}</button><p className="fine">Data is fetched when requested. Optional private wallet history is off by default and requires explicit enablement and manual capture. This connection cannot place orders, change prices, move assets or spend ISK. EVE caches data, so updates may take time to appear.</p><a className="button secondary" href="/demo">Explore the synthetic manufacturing demo</a></section>
    <section className="panel connected"><div className="section-title"><span className="step">03</span><h2>Connected characters</h2></div>{!status?<p>{statusLoading?'Loading connection status…':'Connection status is unavailable.'}</p>:status.characters.length===0?<p className="empty">No EVE characters connected yet.</p>:status.characters.map(c=><div className="character" key={c.characterId}><div><strong>{c.name}</strong><small>Character {c.characterId} · Corporation {c.corporationId}</small>{status.scopes.character.some(scope=>!c.scopes.includes(scope))&&<small>New read features available. Choose an access preset to add them; Reconnect keeps existing permissions.</small>}</div>
     {disconnectId===c.characterId?<div>
-     <p className="alert" role="alert" id="disconnect-warning">Disconnect {c.name} (character {c.characterId})? This will permanently erase this character’s saved wallet history and cancel all your pending sign-ins in {disconnectScope} only. Other copies and your EVE grant will stay unchanged.</p>
+     <p className="alert" role="alert" id="disconnect-warning">Disconnect {c.name} (character {c.characterId})? This will permanently erase this character’s saved wallet history, supply profiles and pending trips in {disconnectScope} only, even if you never saved a profile. It will cancel all your pending sign-ins here. Other copies and your EVE grant will stay unchanged.</p>
      <div className="character-actions">
       <button className="small" autoFocus aria-describedby="disconnect-warning" disabled={busy||statusLoading} onKeyDown={disconnectKey} onClick={cancelDisconnect}>Cancel</button>
       <button className="small" aria-describedby="disconnect-warning" disabled={busy||statusLoading} onKeyDown={disconnectKey} onClick={()=>void disconnect(c.characterId)}>Disconnect and erase history</button>

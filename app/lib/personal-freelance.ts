@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData } from './eve';
-import { analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, displayTextPrefix, overviewDate } from './overview-summary';
 import { walletActivityDecimal, walletActivityFormat, walletActivityExpiry } from './wallet-analytics';
 import type { PersonalFreelance, PersonalFreelanceJob, FreelanceJobState, FreelanceParticipationState, FreelanceFreshness } from './personal-freelance-types';
 
@@ -73,14 +73,8 @@ function envelope(value: unknown, selected: Selection, dataset: 'freelance_jobs'
 function nameOf(value: unknown): Pick<PersonalFreelanceJob, 'name' | 'nameState' | 'nameTruncated'> {
   if (typeof value !== 'string' || value.length > 16384) return invalid();
   const redacted = { name: null, nameState: 'redacted' as const, nameTruncated: false };
-  if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(value)) return redacted;
-  let name = '', count = 0;
-  // Scan every code point even once the displayed prefix is full.
-  for (const character of value) {
-    if (character.length === 1 && /[\ud800-\udfff]/.test(character)) return redacted;
-    if (count++ < 256) name += character;
-  }
-  return { name, nameState: 'reported', nameTruncated: count > 256 };
+  const prefix = displayTextPrefix(value, 256);
+  return prefix ? { name: prefix.text, nameState: 'reported', nameTruncated: prefix.truncated } : redacted;
 }
 function reserve(value: unknown): string {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) return invalid();

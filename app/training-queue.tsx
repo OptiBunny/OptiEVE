@@ -6,7 +6,7 @@ import TrainingCoverage from './training-queue-coverage';
 import type { CharacterQueueAnalytics, CharacterQueueEntry } from './lib/character-analytics-types';
 
 const dayMs = 86400000;
-const time = (value: string | null) => value ? new Date(value).toISOString().replace('T', ' ').replace('.000Z', ' UTC') : 'Not reported';
+const time = (value: string | null) => value ? new Date(value).toISOString().replace('T', ' ').replace(/(?:\.000)?Z$/, ' UTC') : 'Not reported';
 const bucketLabels = {
   elapsed: 'Finish date elapsed', next24h: 'Next 24 hours', days2to7: 'After 24 hours through 7 days',
   days8to30: 'After 7 days through 30 days', later: 'After 30 days', missing: 'No reported finish date',
@@ -21,8 +21,8 @@ function bucketFor(entry: CharacterQueueEntry, asOf: number): Bucket {
 
 export function TrainingFinishChart({ schedule, selectDay }: { schedule: CharacterQueueAnalytics['schedule']; selectDay: (date: string) => void }) {
   const id = useId(), rows = schedule.daily;
-  const first = Date.parse(new Date(schedule.asOf).toISOString().slice(0, 10) + 'T00:00:00Z');
-  const end = Date.parse(schedule.asOf) + 30 * dayMs, last = Date.parse(new Date(end).toISOString().slice(0, 10) + 'T00:00:00Z');
+  const at = Date.parse(schedule.asOf), first = Math.floor(at / dayMs) * dayMs;
+  const end = at + 30 * dayMs, last = first + 30 * dayMs;
   const span = (last - first) / dayMs + 1, maximum = Math.max(1, ...rows.map(row => row.entries));
   const x = (date: string) => 60 + ((Date.parse(date + 'T00:00:00Z') - first) / dayMs + .5) / span * 620;
   const width = Math.min(40, 620 / span * .7), ticks = [...new Set([0, Math.ceil(maximum / 2), maximum])];
@@ -31,7 +31,7 @@ export function TrainingFinishChart({ schedule, selectDay }: { schedule: Charact
     {rows.length ? <div className="operations-chart-scroll" tabIndex={0} role="region" aria-label="Training scheduled-finish chart"><svg viewBox="0 0 720 240" role="img" aria-labelledby={id} className="job-end-chart"><desc>Returned queue entries grouped by scheduled finish date with real UTC calendar spacing. Exact counts and date selection are in the following table.</desc>
       {ticks.map(value => <g key={value}><line x1="60" x2="680" y1={190 - value / maximum * 155} y2={190 - value / maximum * 155} stroke="#334a5e"/><text x="49" y={194 - value / maximum * 155} textAnchor="end" fill="#a8bfd1" fontSize="11">{value}</text></g>)}
       {rows.map(row => <rect key={row.date} x={x(row.date) - width / 2} y={190 - row.entries / maximum * 155} width={width} height={row.entries / maximum * 155} rx="2" fill="#81cbe8"><title>{row.date + ': ' + row.entries + ' scheduled queue finishes'}</title></rect>)}
-      <text x="60" y="218" fill="#a8bfd1" fontSize="11">{new Date(first).toISOString().slice(0, 10)}</text><text x="680" y="218" textAnchor="end" fill="#a8bfd1" fontSize="11">{new Date(last).toISOString().slice(0, 10)}</text><text x="60" y="19" fill="#a8bfd1" fontSize="11">Scheduled queue entries</text>
+      <text x="60" y="218" fill="#a8bfd1" fontSize="11">{new Date(first).toISOString().split('T')[0]}</text><text x="680" y="218" textAnchor="end" fill="#a8bfd1" fontSize="11">{new Date(last).toISOString().split('T')[0]}</text><text x="60" y="19" fill="#a8bfd1" fontSize="11">Scheduled queue entries</text>
     </svg></div> : <p className="overview-state">No reported future finish dates in the next 30 days. Entries with missing dates and later dates remain separate below.</p>}
     <details><summary>Exact scheduled-finish counts and date drill-down</summary><div className="workspace-table-scroll" tabIndex={0} role="region" aria-label="Training scheduled-finish values"><table className="workspace-table"><caption>Full returned queue · reported future finish dates within the next 30 days</caption><thead><tr><th scope="col">Date (UTC)</th><th scope="col">Queue entries</th><th scope="col">Inspect entries</th></tr></thead><tbody>{rows.map(row => <tr key={row.date}><th scope="row">{row.date}</th><td>{row.entries}</td><td><button className="small" aria-label={'Show queue entries scheduled on ' + row.date} onClick={() => selectDay(row.date)}>Show this date</button></td></tr>)}</tbody></table></div></details>
   </figure>;
@@ -66,7 +66,7 @@ export default function TrainingQueue({ queue }: { queue: CharacterQueueAnalytic
     {coverage}
     <h4>Inspect reported queue entries</h4><p className="overview-hint">Filters change only this timeline and table. Summary counts and the daily chart above always cover the full returned queue. Filtering makes no new request.</p>
     <div className="overview-controls"><div><label htmlFor={id + '-bucket'}>Schedule group</label><select id={id + '-bucket'} value={filter} onChange={event => { setFilter(event.target.value as Filter); setDate(''); setPage(0); }}><option value="all">All returned entries</option><option value="next30d">Future finishes within 30 days</option>{(Object.keys(bucketLabels) as Bucket[]).map(key => <option key={key} value={key}>{bucketLabels[key]}</option>)}</select></div>
-      <div><label htmlFor={id + '-date'}>Date from the 30-day chart</label><select id={id + '-date'} value={date} onChange={event => { if (event.target.value) selectDay(event.target.value); else { setDate(''); setPage(0); } }}><option value="">Any date in the selected group</option>{schedule.daily.map(row => <option key={row.date} value={row.date}>{row.date} UTC · {row.entries} entries</option>)}</select></div>
+      <div><label htmlFor={id + '-date'}>Date from the 30-day chart</label><select id={id + '-date'} value={date} onChange={event => { if (event.target.value) selectDay(event.target.value); else { setDate(''); setPage(0); } }}><option value="">Any date in the selected group</option>{date !== '' && !schedule.daily.some(row => row.date === date) && <option value={date}>{date} UTC · no current matches</option>}{schedule.daily.map(row => <option key={row.date} value={row.date}>{row.date} UTC · {row.entries} entries</option>)}</select></div>
       <div><label htmlFor={id + '-query'}>Skill name or type ID</label><input id={id + '-query'} type="search" maxLength={200} value={query} onChange={event => { setQuery(event.target.value); setPage(0); }}/></div>
     </div>
     <p id={id + '-range'} className="overview-state" role="status">{matching.length} matching entries. Timeline shows the first {Math.min(20, matching.length)} in reported queue order; table shows {shown.length ? offset + 1 : 0}–{offset + shown.length}.</p>

@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData, readCorporationData } from './eve';
 import { searchManufacturingItems, readManufacturingCatalogStatus, findPublishedManufacturingItem, ManufacturingCatalogError } from './manufacturing-catalog';
-import { assessManufacturing, validateManufacturingAssessmentInput, manufacturingAbortable, manufacturingExpiryTime, manufacturingPrivateExpiry, type ManufacturingAssessment } from './manufacturing-assessment';
+import { assessManufacturing, validateManufacturingAssessmentInput, manufacturingAbortable, manufacturingCardClocks, manufacturingQuoteDeadline, manufacturingExpiryTime, manufacturingPrivateExpiry, type ManufacturingAssessment } from './manufacturing-assessment';
 import { compareManufacturing, planManufacturing, validateManufacturingPlanningInput } from './manufacturing-planning';
 import { ManufacturingInputError } from './manufacturing-estimate';
 import { ManufacturingMarketError } from './manufacturing-market';
@@ -27,9 +27,13 @@ export function manufacturingCard(key: string, job: Pick<ManufacturingJob, 'blue
     profitISK: e.instantSale.economicProfitISK, listedProfitISK: e.listedSale?.economicProfitISK ?? null,
     affordable: e.eligibility.wallet.instantScenarioAffordable, recipeCurrent: value.currentRecipeVerified,
     stockCoverage: value.stockCoverage, ownOrdersComplete: value.ownOrdersComplete,
+    quoteValidUntil: value[manufacturingQuoteDeadline] ?? null,
     materials: e.materials.map(row => ({ typeId: row.typeId, name: row.name, requiredQuantity: row.requiredQuantity, ownedQuantity: row.ownedAvailableQuantity, usedQuantity: row.ownedUsedQuantity, missingQuantity: row.missingQuantity, buyISK: row.additionalPurchaseISK })),
     reasons: [...new Set([...value.conditions, ...e.reasons, ...value.limitations])].slice(0, 150),
-    freshness: value.privateSources.map(row => ({ label: `${row.entity} ${row.dataset}${row.page === null ? '' : ` page ${row.page}`}`, status: row.freshness, cacheExpires: row.cacheExpires })),
+    freshness: [
+      ...value.privateSources.map(row => ({ label: `${row.entity} ${row.dataset}${row.page === null ? '' : ` page ${row.page}`}`, status: row.freshness, cacheExpires: row.cacheExpires })),
+      ...(value[manufacturingCardClocks] ?? []),
+    ],
   };
 }
 

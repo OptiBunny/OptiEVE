@@ -81,7 +81,7 @@ type Dependencies = {
   publicNames?: (ids: number[], signal?: AbortSignal) => Promise<unknown>;
   now?: () => number;
 };
-type Table = { columns: CorporationWorkspaceColumn[]; rows: CorporationWorkspaceRow[]; details?: CorporationWorkspace['details']; message: string; coverage: CorporationWorkspace['coverage']; next: CorporationWorkspaceRequest | null };
+type Table = Pick<CorporationWorkspace, 'columns' | 'rows' | 'details' | 'message' | 'coverage' | 'next' | 'recovery'>;
 
 // Bound the caller's wait even when storage or a provider ignores cancellation.
 async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -92,8 +92,8 @@ async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promis
   finally { signal.removeEventListener('abort', cancel); }
 }
 
-function blank(selected: CorporationWorkspaceRequest, now: number, status: CorporationWorkspace['status'], message: string): CorporationWorkspace {
-  return { view: selected.view, characterId: selected.characterId, generatedAt: new Date(now).toISOString(), status, message, scope: scopes[selected.view], coverage: 'unavailable', retrievedAt: null, cacheExpires: null, sources: [], columns: [], rows: [], next: null };
+function blank(selected: CorporationWorkspaceRequest, now: number, status: CorporationWorkspace['status'], message: string, recovery?: CorporationWorkspace['recovery']): CorporationWorkspace {
+  return { view: selected.view, characterId: selected.characterId, generatedAt: new Date(now).toISOString(), status, message, scope: scopes[selected.view], coverage: 'unavailable', retrievedAt: null, cacheExpires: null, sources: [], columns: [], rows: [], next: null, ...(recovery && { recovery }) };
 }
 function definition(selected: CorporationWorkspaceRequest): ReadArgs {
   const base = { characterId: selected.characterId };
@@ -124,10 +124,10 @@ function nextCursorBatch(selected: Extract<CorporationWorkspaceRequest, { view: 
   return { ...selected, [direction]: token };
 }
 
-function pageTable(selected: SlicedRequest, all: CorporationWorkspaceRow[], pagination: unknown): Pick<Table, 'rows' | 'coverage' | 'next' | 'message'> {
+function pageTable(selected: SlicedRequest, all: CorporationWorkspaceRow[], pagination: unknown): Pick<Table, 'rows' | 'coverage' | 'next' | 'message' | 'recovery'> {
   const offset = selected.offset ?? 0;
   const label = selected.view === 'contract_items' ? 'items for this contract' : selected.view === 'contract_bids' ? 'bids for this contract' : selected.view === 'order_history' ? 'historical orders' : selected.view;
-  if (offset && offset >= all.length) return { rows: [], coverage: 'unknown', next: null, message: 'This slice is no longer available. The provider feed may have changed; reload its first batch.' };
+  if (offset && offset >= all.length) return { rows: [], coverage: 'unknown', next: null, recovery: 'first_batch', message: 'This slice is no longer available. The provider feed may have changed. Reload the first batch.' };
   const portion = all.slice(offset, offset + 100);
   if (selected.view === 'contract_items' || selected.view === 'facilities') {
     if (!record(pagination) || pagination.kind !== 'none') return invalid();
@@ -450,7 +450,7 @@ export function createCorporationWorkspaceReader(dependencies: Dependencies) {
     const connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId);
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
     signal.throwIfAborted();
-    if (!connection.scopes.includes(scopes[selected.view])) return blank(selected, now(), 'needs_permission', 'This character has not granted the required read permission. Select that optional permission and authorize again; existing grants are not changed automatically.');
+    if (!connection.scopes.includes(scopes[selected.view])) return blank(selected, now(), 'needs_permission', 'This character has not granted the required read permission. Select that optional permission and authorize again; existing grants are not changed automatically.', 'review_access');
     const sources: CorporationWorkspace['sources'] = [];
     let corporationId: number | undefined;
     try {
@@ -499,11 +499,12 @@ export function createCorporationWorkspaceReader(dependencies: Dependencies) {
       const freshness = sources.map(source => analyticsCacheFreshness(source.retrievedAt, source.cacheExpires, completedAt));
       return { ...blank(selected, completedAt, rendered.coverage === 'complete' && freshness.every(state => state === 'fresh') && !namesIncomplete ? 'ready' : 'partial', rendered.message), ...rendered, ...(corporationId === undefined ? {} : { corporationId }), retrievedAt, cacheExpires, sources, message: rendered.message + (freshness.includes('unknown') ? ' At least one snapshot has unknown cache freshness; refresh before relying on it.' : freshness.includes('stale') ? ' At least one snapshot has reached its reported cache expiry; refresh before relying on it.' : '') };
     } catch (error) {
-      if (signal.aborted) return blank(selected, now(), 'unavailable', 'The request was cancelled or reached its time limit. Load the view again to retry.');
-      if (error instanceof EveError && error.status === 403) return blank(selected, now(), 'unavailable', 'EVE denied this read. Check the granted read permission and the character’s corporation role; no additional role is requested automatically.');
-      if (error instanceof EveError && error.status === 429) return blank(selected, now(), 'unavailable', 'EVE is rate limiting requests. Wait before loading the view again. No automatic retry was made.');
-      if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selected, now(), 'unavailable', 'The connection, corporation membership or selected record changed, or authorization expired. Reload connection status and the first batch. No mixed or partial detail is shown.');
-      return blank(selected, now(), 'error', error instanceof OverviewDataError ? 'EVE returned data that could not be displayed safely. No balance or contribution is assumed.' : 'This EVE read could not be loaded. Try again; no missing balance or contribution is assumed to be zero.');
+      if (signal.aborted) return blank(selected, now(), 'unavailable', 'The request was cancelled or reached its time limit. Load the view again to retry.', 'retry');
+      if (error instanceof EveError && error.status === 403) return blank(selected, now(), 'unavailable', 'EVE denied this read. Check the granted read permission and the character’s corporation role; no additional role is requested automatically.', 'review_access');
+      if (error instanceof EveError && error.status === 429) return blank(selected, now(), 'unavailable', 'EVE is rate limiting requests. Wait before loading the view again. No automatic retry was made.', 'retry');
+      if (error instanceof EveError && [401, 404, 409].includes(error.status)) return blank(selected, now(), 'unavailable', 'The connection, corporation membership or selected record changed, or authorization expired. Reload connection status and the first batch. No mixed or partial detail is shown.', 'first_batch');
+      const retryable = !(error instanceof OverviewDataError) && (!(error instanceof EveError) || error.status === 408 || error.status >= 500);
+      return blank(selected, now(), 'error', error instanceof OverviewDataError ? 'EVE returned data that could not be displayed safely. No balance or contribution is assumed.' : 'This EVE read could not be loaded. Try again; no missing balance or contribution is assumed to be zero.', retryable ? 'retry' : 'first_batch');
     }
   };
 }

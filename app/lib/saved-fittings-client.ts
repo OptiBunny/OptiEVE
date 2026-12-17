@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { displayTextPrefix } from './overview-summary';
 import type { SavedFittings, SavedFittingsArgs, FittingFlagGroup } from './saved-fittings-types';
 
 const id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const count = z.number().int().min(0).max(1000), records = z.number().int().min(0).max(10000);
 const timestamp = z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
-const safeText = (points: number) => z.string().max(points * 2).refine(value => Array.from(value).length <= points && !/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(value) && !Array.from(value).some(character => character.length === 1 && /[\ud800-\udfff]/.test(character)));
+const safeText = (points: number) => z.string().max(points * 2).refine(value => displayTextPrefix(value, points)?.truncated === false);
 const flags = ['Cargo', 'DroneBay', 'FighterBay', 'Invalid', 'HiSlot0', 'HiSlot1', 'HiSlot2', 'HiSlot3', 'HiSlot4', 'HiSlot5', 'HiSlot6', 'HiSlot7', 'LoSlot0', 'LoSlot1', 'LoSlot2', 'LoSlot3', 'LoSlot4', 'LoSlot5', 'LoSlot6', 'LoSlot7', 'MedSlot0', 'MedSlot1', 'MedSlot2', 'MedSlot3', 'MedSlot4', 'MedSlot5', 'MedSlot6', 'MedSlot7', 'RigSlot0', 'RigSlot1', 'RigSlot2', 'ServiceSlot0', 'ServiceSlot1', 'ServiceSlot2', 'ServiceSlot3', 'ServiceSlot4', 'ServiceSlot5', 'ServiceSlot6', 'ServiceSlot7', 'SubSystemSlot0', 'SubSystemSlot1', 'SubSystemSlot2', 'SubSystemSlot3'] as const;
 const groups = ['high', 'medium', 'low', 'rig', 'subsystem', 'service', 'cargo', 'drone_bay', 'fighter_bay', 'invalid'] as const;
 const text = z.string().max(2048);

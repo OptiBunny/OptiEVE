@@ -1,9 +1,9 @@
 import { ConnectionResponseError, readWorkspacePayload } from './connection-client';
-import { extractionSchedule, overviewDate } from './overview-summary';
+import { extractionSchedule, isOverviewText, overviewDate } from './overview-summary';
 import type { CorporationWorkspace, CorporationWorkspaceColumn, CorporationWorkspaceRequest } from './corporation-workspace-types';
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const text = (value: unknown): value is string => typeof value === 'string' && value.length <= 2048;
+const text = (value: unknown): value is string => typeof value === 'string' && value.length <= 2048 && isOverviewText(value);
 const date = (value: unknown): value is string => overviewDate(value) !== null;
 const metadataDate = (value: unknown): value is string => typeof value === 'string' && value.length === 24 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const nullableDate = (value: unknown) => value === null || metadataDate(value);
@@ -38,6 +38,15 @@ export function corporationWorkspaceResponse(value: unknown, args: CorporationWo
       !nullableDate(value.retrievedAt) || !nullableDate(value.cacheExpires) || !Array.isArray(value.sources) || value.sources.length > 4 ||
       !value.sources.every(source => record(source) && text(source.dataset) && text(source.scope) && metadataDate(source.retrievedAt) && nullableDate(source.cacheExpires)) ||
       !Array.isArray(value.columns) || value.columns.length > 12 || !Array.isArray(value.rows) || value.rows.length > 100) return invalid();
+  if (value.recovery !== undefined) {
+    const failed = value.coverage === 'unavailable' && (value.status === 'unavailable' || value.status === 'error');
+    const missingAccess = value.coverage === 'unavailable' && (value.status === 'needs_permission' || value.status === 'unavailable');
+    const missingSlice = value.status === 'partial' && value.coverage === 'unknown' && 'offset' in args && !!args.offset;
+    if (value.rows.length || value.next !== null || value.details !== undefined ||
+        !(value.recovery === 'retry' && failed ||
+          value.recovery === 'review_access' && missingAccess ||
+          value.recovery === 'first_batch' && (failed || missingSlice))) return invalid();
+  }
   let latestIssue: number | null = null;
   if (value.status === 'ready' || value.status === 'partial') {
     if (!metadataDate(value.retrievedAt) || value.coverage === 'unavailable' || value.sources.length === 0) return invalid();
@@ -120,16 +129,20 @@ export function corporationWorkspaceResponse(value: unknown, args: CorporationWo
   return value as CorporationWorkspace;
 }
 
+const countFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+const currencyFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const utcFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' });
+
 export function formatCorporationCell(value: string | number, column: CorporationWorkspaceColumn): string {
   if (['fuelUntil', 'timerEnd', 'unanchorAt', 'start', 'arrival', 'decay', 'lastModified'].includes(column.key) && date(value)) {
-    return new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }) + ' UTC';
+    return utcFormat.format(new Date(value)) + ' UTC';
   }
   if (column.unit === 'datetime' && date(value)) return new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   // Identifiers and untyped numeric values retain their exact digits. Formatting
   // counts or prices must never introduce separators into IDs copied for lookups.
   const currency = column.unit === 'ISK' || ['initialReward', 'remainingReward'].includes(column.key);
   if (typeof value === 'number' && (currency || column.unit === 'count')) {
-    return new Intl.NumberFormat(undefined, { maximumFractionDigits: currency ? 2 : 0 }).format(value) + (currency ? ' ISK' : '');
+    return (currency ? currencyFormat : countFormat).format(value) + (currency ? ' ISK' : '');
   }
   return String(value);
 }

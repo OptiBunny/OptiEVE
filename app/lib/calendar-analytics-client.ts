@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { displayTextPrefix } from './overview-summary';
 import type { CalendarAnalytics, CalendarAnalyticsArgs } from './calendar-analytics-types';
 
 const count = z.number().int().min(0).max(50), id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -8,7 +9,7 @@ const day = z.string().length(10).regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => N
 const response = z.enum(['accepted', 'declined', 'tentative', 'not_responded']).nullable();
 const responseOrder = ['accepted', 'declined', 'tentative', 'not_responded', null] as const;
 const text = z.string().max(2048), argsSchema = z.strictObject({ characterId: id, fromEvent: id.optional() });
-const safeTitle = z.string().max(512).refine(value => Array.from(value).length <= 256 && !/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(value) && !Array.from(value).some(character => character.length === 1 && /[\ud800-\udfff]/.test(character)));
+const safeTitle = z.string().max(512).refine(value => displayTextPrefix(value, 256)?.truncated === false);
 const schema = z.strictObject({
   characterId: id, generatedAt: timestamp, status: z.enum(['ready', 'partial', 'needs_permission', 'unavailable', 'error']), message: text, scope: z.literal('esi-calendar.read_calendar_events.v1'),
   coverage: z.strictObject({ kind: z.enum(['returned_batch', 'unavailable']), fromEvent: id.nullable(), nextFromEvent: id.nullable(), continuation: z.enum(['available', 'empty', 'missing_last_id', 'unchanged_cursor', 'unavailable']), events: count }),

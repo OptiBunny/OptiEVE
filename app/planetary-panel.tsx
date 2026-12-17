@@ -1,5 +1,7 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import EveRefresh from './eve-refresh';
+import { useState } from 'react';
+import useAnalyticsRead from './use-analytics-read';
 import { ConnectionResponseError } from './lib/connection-client';
 import { planetaryAnalyticsRequest } from './lib/planetary-analytics-client';
 import type { PlanetaryAnalytics, PlanetaryExtractor, PlanetaryType } from './lib/planetary-analytics-types';
@@ -43,8 +45,8 @@ export function PlanetaryResults({ result }: { result: PlanetaryAnalytics }) {
     </figure>
     <div className="overview-controls">
       <div><label htmlFor="colony-expiry-filter">Reported expiry window</label><select id="colony-expiry-filter" value={bucket} onChange={event => selectBucket(event.target.value)}><option value="all">All reported extractor rows</option>{buckets.map(([key, label]) => <option key={key} value={key}>{label}</option>)}<option value="next30">Next 30 rolling days</option></select></div>
-      <div><label htmlFor="colony-date-filter">UTC expiry date within next 30 days</label><select id="colony-date-filter" value={date} onChange={event => selectDate(event.target.value)}><option value="">All dates</option>{schedule.daily.map(row => <option key={row.date} value={row.date}>{row.date}</option>)}</select></div>
-      <div><label htmlFor="colony-product-filter">Reported product</label><select id="colony-product-filter" value={product} onChange={event => { setProduct(event.target.value); setPage(0); }}><option value="all">All products</option><option value="missing">Not reported</option>{products.map(([id, name]) => <option key={id} value={id}>{name} · {id}</option>)}</select></div>
+      <div><label htmlFor="colony-date-filter">UTC expiry date within next 30 days</label><select id="colony-date-filter" value={date} onChange={event => selectDate(event.target.value)}><option value="">All dates</option>{date !== '' && !schedule.daily.some(row => row.date === date) && <option value={date}>{date} · no current matches</option>}{schedule.daily.map(row => <option key={row.date} value={row.date}>{row.date}</option>)}</select></div>
+      <div><label htmlFor="colony-product-filter">Reported product</label><select id="colony-product-filter" value={product} onChange={event => { setProduct(event.target.value); setPage(0); }}><option value="all">All products</option><option value="missing">Not reported</option>{product !== 'all' && product !== 'missing' && !products.some(([id]) => String(id) === product) && <option value={product}>Type {product} · no current matches</option>}{products.map(([id, name]) => <option key={id} value={id}>{name} · {id}</option>)}</select></div>
       <div><label htmlFor="colony-search">Type, product or row reference</label><input id="colony-search" type="search" maxLength={512} value={query} onChange={event => { setQuery(event.target.value); setPage(0); }}/></div>
       <button className="small" onClick={reset}>Reset extractor filters</button>
     </div>
@@ -55,27 +57,59 @@ export function PlanetaryResults({ result }: { result: PlanetaryAnalytics }) {
   </div>;
 }
 
-export default function PlanetaryPanel({ characterId, planets }: { characterId: number; planets: PlanetaryChoice[] }) {
-  const [planetId, setPlanetId] = useState(planets[0]?.planetId ?? 0), [result, setResult] = useState<PlanetaryAnalytics | null>(null), [busy, setBusy] = useState(false), [error, setError] = useState(''), [signedOut, setSignedOut] = useState(false);
-  const [generation, setGeneration] = useState(0); const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), []);
-  function clear() { setGeneration(value => value + 1); active.current?.abort(); active.current = null; setResult(null); setBusy(false); setError(''); setSignedOut(false); }
-  async function load() {
-    clear(); if (!planets.some(planet => planet.planetId === planetId)) return;
-    const controller = new AbortController(); active.current = controller; setBusy(true);
-    try { const value = await planetaryAnalyticsRequest({ characterId, planetId }, controller.signal); if (active.current === controller && !controller.signal.aborted) setResult(value); }
-    catch (failure) { if (active.current === controller && !controller.signal.aborted) { setError((failure as Error).message); setSignedOut(failure instanceof ConnectionResponseError && failure.status === 401); } }
-    finally { if (active.current === controller) setBusy(false); }
+function omittedFromList(value: PlanetaryAnalytics) {
+  return value.status === 'unavailable' && value.sources.colonies.status === 'ready' &&
+    value.colony === null && value.sources.layout.status === 'not_requested';
+}
+
+export default function PlanetaryPanel({ characterId, planets, paused = false, canLoad, onActiveChange }: {
+  characterId: number; planets: PlanetaryChoice[]; paused?: boolean; canLoad?: () => boolean; onActiveChange?: (active: boolean) => void;
+}) {
+  const read = useAnalyticsRead<PlanetaryAnalytics>();
+  const { result: response, busy } = read;
+  const [selected, setPlanetId] = useState(planets[0]?.planetId ?? 0), [error, setError] = useState(''), [signedOut, setSignedOut] = useState(false);
+  const planetId = planets.some(planet => planet.planetId === selected) ? selected : planets[0]?.planetId ?? 0;
+  const result = response?.characterId === characterId && response.planetId === planetId ? response : null;
+  const omitted = result && omittedFromList(result);
+  const [generation, setGeneration] = useState(0);
+  function clear() { onActiveChange?.(false); setGeneration(value => value + 1); read.clear(); setError(''); setSignedOut(false); }
+  async function load(refresh = false) {
+    if (paused || !planetId || canLoad?.() === false) return;
+    const controller = read.begin(refresh, clear);
+    if (!controller) return;
+    onActiveChange?.(true);
+    try {
+      const value = await planetaryAnalyticsRequest({ characterId, planetId }, controller.signal);
+      if (!read.publish(controller, value)) return;
+      // The parent can refresh its list again when no layout was requested.
+      if (omittedFromList(value)) onActiveChange?.(false);
+    } catch (failure) {
+      if (!read.owns(controller)) return;
+      if (refresh) clear();
+      else onActiveChange?.(false);
+      setError((failure as Error).message);
+      setSignedOut(failure instanceof ConnectionResponseError && failure.status === 401);
+    } finally {
+      if (read.finish(controller) && !refresh && controller.signal.aborted) onActiveChange?.(false);
+    }
   }
   return <section aria-labelledby="selected-colony-heading">
     <h3 id="selected-colony-heading">Selected colony extractor evidence</h3>
     <p>Choose from this displayed planet batch, then load one colony. The owned colony list is checked again before its layout is read. Changing the choice does not load data.</p>
-    <div className="overview-controls"><div><label htmlFor="colony-planet">Displayed colony planet</label><select id="colony-planet" value={planetId} onChange={event => { clear(); setPlanetId(Number(event.target.value)); }}>{planets.map(planet => <option key={planet.planetId} value={planet.planetId}>Planet {planet.planetId} · {planet.planetType} · system {planet.solarSystemId}</option>)}</select></div><button className="button secondary" disabled={busy || !planetId} onClick={() => void load()}>{busy ? 'Loading selected colony…' : result ? 'Refresh selected colony' : 'Load selected colony'}</button>{busy && <button className="small" onClick={clear}>Cancel colony load</button>}</div>
+    <div className="overview-controls"><div><label htmlFor="colony-planet">Displayed colony planet</label>
+      <select id="colony-planet" disabled={paused} value={planetId} onChange={event => { clear(); setPlanetId(Number(event.target.value)); }}>
+        {planets.map(planet => <option key={planet.planetId} value={planet.planetId}>Planet {planet.planetId} · {planet.planetType} · system {planet.solarSystemId}</option>)}
+      </select>
+    </div><button className="button secondary" disabled={busy || paused || !planetId} onClick={() => void load()}>{busy ? 'Loading selected colony…' : result && !omitted ? 'Refresh selected colony' : 'Load selected colony'}</button>{busy && <button className="small" onClick={() => read.cancelPending(clear)}>Cancel colony load</button>}</div>
     <p className="overview-hint">EVE recalculates colony information when you view the colony in the EVE client. HTTP cache freshness is separate from simulation updates; this view cannot establish current production or running state.</p>
+    <EveRefresh data={omitted ? null : result} busy={busy} error={error} paused={paused}
+      onRefresh={() => result && !omitted && !paused ? load(true) : undefined} cancel={read.cancel}/>
     {error && <div role="alert" className="alert">{error}{signedOut && <p><a href="/signin-with-chatgpt?return_to=%2F" target="_top">Sign in with ChatGPT</a></p>}</div>}
-    <p role="status" aria-live="polite">{busy ? 'Reading only the selected colony; this may take up to a minute.' : result ? `Colony evidence loaded ${time(result.generatedAt)}.` : 'No colony layout loaded.'}</p>
-    {result && <article className="overview-card"><p>{result.message}</p>{result.colony && <p>Planet {result.planetId} · {result.colony.planetType} · system {result.colony.solarSystemId} · upgrade {result.colony.upgradeLevel} · listing reports {result.colony.reportedPins} pins. Provider last update: {time(result.colony.lastUpdateAt)}.</p>}
-      <PlanetaryResults key={`${generation}:${result.characterId}:${result.planetId}:${result.generatedAt}`} result={result}/>
+    <p role="status" aria-live="polite">{busy ? 'Reading only the selected colony; this may take up to a minute.' : result ? `${result.summary ? 'Colony evidence loaded' : 'Last attempt'} ${time(result.generatedAt)}.` : 'No colony layout loaded.'}</p>
+    {result && <article className="overview-card"><p>{result.message}</p>
+      {omitted && <p>Use “Refresh this view” above to update the planet list, then choose a colony.</p>}
+      {result.colony && <p>Planet {result.planetId} · {result.colony.planetType} · system {result.colony.solarSystemId} · upgrade {result.colony.upgradeLevel} · listing reports {result.colony.reportedPins} pins. Provider last update: {time(result.colony.lastUpdateAt)}.</p>}
+      <PlanetaryResults key={`${generation}:${result.characterId}:${result.planetId}`} result={result}/>
       <details className="overview-freshness"><summary>Colony sources, limits &amp; freshness</summary>{(['colonies', 'layout'] as const).map(key => { const source = result.sources[key]; return <div key={key}><h4>{key === 'colonies' ? 'Owned colony list' : 'Selected layout'}: {source.status}</h4><p>{source.message}</p><p>Accepted rows: {source.rows ?? 'unknown'} · HTTP cache: {source.freshness.state}</p><p>Fetched: {time(source.freshness.retrievedAt)} · cache expiry: {time(source.freshness.cacheExpires)} · last modified: {time(source.freshness.lastModified)}</p></div>; })}<p>Existing read permission: <code>{result.scope}</code></p><ul>{result.limitations.map((item, index) => <li key={index}>{item}</li>)}</ul></details>
     </article>}
   </section>;

@@ -107,45 +107,42 @@ function view(characterId: number, owner: WalletHistoryOwner, payload: Payload, 
   // Only explicitly requested comparisons use exact adjacent intervals. Preserve
   // legacy report behavior for provider timestamps within its 60-second tolerance.
   const visibleThrough = comparePrevious ? at : at + 60000;
-  const events = saved.events.filter(event => {
-    const timestamp = Date.parse(event.date);
-    return timestamp >= currentStart && timestamp <= visibleThrough;
-  });
   const captureAhead = saved.lastCapture !== null && Date.parse(saved.lastCapture.at) > at + 60000;
   if (captureAhead) message += ' The last capture is ahead of the current server clock. Its details will reappear when the clock catches up.';
   const total = walletActivityBucket(), daily = new Map<string, ReturnType<typeof walletActivityBucket>>(), categories = new Map<WalletActivityCategoryId, ReturnType<typeof walletActivityBucket>>();
   let earliest: string | null = null, latest: string | null = null;
-  for (const event of events) {
-    const amount = event.amount === null ? null : storedAmount(event.amount), day = event.date.slice(0, 10);
-    if (!daily.has(day)) daily.set(day, walletActivityBucket());
-    if (!categories.has(event.category)) categories.set(event.category, walletActivityBucket());
-    accumulateWalletActivity(total, amount); accumulateWalletActivity(daily.get(day)!, amount); accumulateWalletActivity(categories.get(event.category)!, amount);
-    earliest = earliest === null || event.date.localeCompare(earliest) < 0 ? event.date : earliest;
-    latest = latest === null || event.date.localeCompare(latest) > 0 ? event.date : latest;
-  }
-  const summary = walletActivityProject(total);
   let comparison: WalletHistoryView['comparison'];
-  if (comparePrevious) {
-    const previousStart = currentStart - range * DAY, retentionStart = at - settings.retentionDays * DAY, prior = walletActivityBucket();
-    let previousEarliest: string | null = null, previousLatest: string | null = null;
-    for (const event of saved.events) {
-      const date = Date.parse(event.date);
-      if (date < previousStart || date >= currentStart) continue;
+  const previousStart = currentStart - range * DAY, retentionStart = at - settings.retentionDays * DAY;
+  const prior = comparePrevious ? walletActivityBucket() : null;
+  let previousEarliest: string | null = null, previousLatest: string | null = null;
+  for (const event of saved.events) {
+    const timestamp = Date.parse(event.date);
+    if (timestamp >= currentStart && timestamp <= visibleThrough) {
+      const amount = event.amount === null ? null : storedAmount(event.amount), day = event.date.slice(0, 10);
+      if (!daily.has(day)) daily.set(day, walletActivityBucket());
+      if (!categories.has(event.category)) categories.set(event.category, walletActivityBucket());
+      accumulateWalletActivity(total, amount); accumulateWalletActivity(daily.get(day)!, amount); accumulateWalletActivity(categories.get(event.category)!, amount);
+      earliest = earliest === null || event.date.localeCompare(earliest) < 0 ? event.date : earliest;
+      latest = latest === null || event.date.localeCompare(latest) > 0 ? event.date : latest;
+    } else if (prior && timestamp >= previousStart && timestamp < currentStart) {
       accumulateWalletActivity(prior, event.amount === null ? null : storedAmount(event.amount));
       previousEarliest = previousEarliest === null || event.date.localeCompare(previousEarliest) < 0 ? event.date : previousEarliest;
       previousLatest = previousLatest === null || event.date.localeCompare(previousLatest) > 0 ? event.date : previousLatest;
     }
+  }
+  const summary = walletActivityProject(total);
+  if (prior) {
     const previousSummary = walletActivityProject(prior), previousTotals = prior.entries ? previousSummary.totals : null;
     const currentClipped = currentStart < retentionStart, previousClipped = previousStart < retentionStart;
     comparison = {
       current: { startsAt: new Date(currentStart).toISOString(), endsAt: new Date(at).toISOString(), retentionClipped: currentClipped },
       previous: { startsAt: new Date(previousStart).toISOString(), endsBefore: new Date(currentStart).toISOString(), retentionClipped: previousClipped, ...previousSummary, totals: previousTotals, earliest: previousEarliest, latest: previousLatest },
-      observedDelta: events.length && summary.totals && previousTotals && !summary.missingAmountEntries && !previousSummary.missingAmountEntries && !currentClipped && !previousClipped ? observedDifference(summary.totals, previousTotals) : null,
+      observedDelta: total.entries && summary.totals && previousTotals && !summary.missingAmountEntries && !previousSummary.missingAmountEntries && !currentClipped && !previousClipped ? observedDifference(summary.totals, previousTotals) : null,
     };
   }
   return {
-    characterId, generatedAt: new Date(at).toISOString(), observationsAvailable, status: !observationsAvailable ? 'needs_permission' : !settings.enabled ? 'disabled' : events.length ? 'partial' : 'empty', message, settings,
-    report: { days: range, ...summary, totals: events.length ? summary.totals : null, earliest, latest,
+    characterId, generatedAt: new Date(at).toISOString(), observationsAvailable, status: !observationsAvailable ? 'needs_permission' : !settings.enabled ? 'disabled' : total.entries ? 'partial' : 'empty', message, settings,
+    report: { days: range, ...summary, totals: total.entries ? summary.totals : null, earliest, latest,
       daily: [...daily].sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, ...walletActivityProject(value) })),
       categories: [...categories].sort(([a], [b]) => a.localeCompare(b)).map(([id, value]) => ({ id, label: walletActivityCategoryLabels[id], ...walletActivityProject(value) })),
     },

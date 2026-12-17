@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { isOverviewText } from './overview-summary';
 import { blueprintCollectionProgress, blueprintCollectionResponse, readBlueprintStreamLines } from './blueprint-collection-client';
 import type { BlueprintCollectionProgress } from './blueprint-collection-types';
 import type { BlueprintAssetStage, BlueprintReconciliation, BlueprintReconciliationArgs, BlueprintReconciliationProgress } from './blueprint-reconciliation-types';
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), id = count.min(1), rows = count.max(50000);
 const date = z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
-const text = z.string().max(2048), name = z.string().min(1).max(512).refine(value => value.trim() === value && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value));
+const text = z.string().max(2048), name = z.string().min(1).max(512).refine(value => value.trim() === value && isOverviewText(value));
 const status = z.enum(['ready', 'partial', 'needs_permission', 'unavailable', 'error']), copyStatus = z.enum(['copy', 'not_copy', 'unknown']);
 const argsSchema = z.strictObject({ characterId: id });
 const progressSchema = z.strictObject({ phase: z.enum(['blueprints', 'assets']), blueprints: z.unknown(), assets: z.unknown() });

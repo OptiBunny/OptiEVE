@@ -2,20 +2,47 @@
 
 Use **Setup → Connections** to review a character’s access. In character workspaces, select the character you want to inspect. The sections below describe what each view shows, which records it reads, and how to interpret missing or partial results.
 
+## Refresh while the app is open
+
+Select a view and load it once. OptiEVE shows the age of the oldest reported read and the next refresh time on your device. It uses EVE’s cache deadlines. An open tab that wakes after a delay checks once for overdue data. You can still refresh manually. Missing or stale timing, a failed read or a rate limit can pause updates. Wait for access to recover before retrying.
+
+The overview updates due sections together. Supply Manager can check just your wallet, location or ship while the rest of the evidence is current. Changes to the ship or dock can require a new stock check. Reports that calculate one result from several sources read those inputs together. A plan past its safety limit stays hidden until fresh evidence is available.
+
+Editing setup or saving a departure pauses updates to the plan. Your selected route and sorting survive an automatic update. A reported departure stays on hold until you reconcile it yourself. Closing the window stops refresh. On reopening, choose the view and load it again. OptiEVE checks your current access before restoring saved profiles and pending trips. Automatic refresh never saves wallet history, advances to a new page or takes an action in EVE.
+
 | Find a task | Dashboard topics |
 | --- | --- |
 | Character | [Notifications](#notifications) · [Contacts](#contacts) · [Mail](#mail-activity) · [Fittings](#saved-fittings) · [Clones and implants](#clones-and-implants) · [Calendar](#calendar-summaries) · [Reputation and loyalty](#reputation-and-loyalty) |
 | Finance | [Historical orders](#personal-historical-orders) · [Regional prices](#regional-market-history) · [Saved wallet history](#saved-wallet-history-and-reports) |
 | Industry and jobs | [Manufacturing in chat](#manufacturing-planning-in-chat) · [Personal industry](#personal-industry) · [Freelance jobs](#personal-freelance-participation) |
-| Operations | [Open orders, blueprints, inventory, industry jobs, training and corporation views](operations-guide.md) |
+| Operations | [Supply Manager](#supply-manager) · [Open orders, blueprints, inventory, industry jobs, training and corporation views](operations-guide.md) |
 
 [Setup and character connection](../README.md#connect-a-character) · [MCP tool reference](tool-reference.md)
 
 ## Workspace navigation
 
-On a large screen, choose a workspace under **Character**, **Finance**, **Operations** or **Setup**. On a small screen, open **Workspace view** for the same 23 destinations. Leaving a data workspace clears its displayed results. When you return, use its load button to fetch them again. Switching views saves no navigation preference and starts no history capture or background collection.
+On a large screen, choose a workspace under **Character**, **Finance**, **Operations** or **Setup**. On a small screen, open **Workspace view** for the same destinations. Leaving a data workspace clears its displayed results. When you return, use its load button to fetch them again. Switching views saves no navigation preference and starts no history capture or background collection.
 
 Character detail and corporation workspace results keep data coverage separate from cache freshness. A response with missing or unsupported cache-expiry evidence, or one that has expired by the time the load finishes, stays visibly partial while its accepted rows remain available. Optional public type/system labels have their own cache evidence; a fresh private response does not make those labels fresh. Cache age does not establish current game state or complete ownership.
+
+## Supply Manager
+
+Open **Operations → Supply Manager**. You can use the desktop app without ChatGPT. Live prices and holdings need a connection to EVE.
+
+1. Choose a character, inventory and wallet. Set the market, factory and any storage or staging sites. Choose the hangar divisions you use for working stock. Keep outbound divisions separate.
+2. Add materials and set your targets. A **Make** rule also counts its ingredients toward the 24 distinct item types per plan. Enter planned demand once. Leave out inputs already installed in jobs.
+3. Check your own orders in EVE before confirming that other orders you own do not affect the selected prices. Choose **Refresh plan**. If the check is missing, quotes and ISK targets are unavailable. Review the prices again after changing the station, materials or production policy.
+4. Choose **Save profile** to reuse this setup. On your next visit, check the selected character and profile before refreshing. Each saved profile has a number in the current list. Check the number and saved factory in the deletion prompt, especially when profiles have similar names.
+
+### Reporting a trip
+
+In **Hauling**, verify the pickup, next stop and cargo already aboard. Enter the actual free space if the estimate is missing or out of date. If you set a cargo value limit, check **Value already aboard (ISK)** too. When the estimate is missing, enter the full value of the cargo, including unpriced items. Enter 0 only for an empty hold. Choose **Calculate load**. After loading in EVE, choose **Report this load departed** and wait for **Departure saved** before closing. If you have only a ship count, choose **Report without manifest**. OptiEVE holds the affected stock without guessing what each ship carried.
+
+Reopen the same installation and sign in with the same account. Select the same pilot and inventory and choose **Refresh plan**. Holds apply across profiles for that pilot, corporation and inventory. After changing corporations, earlier holds no longer apply, even for personal inventory. Check outstanding loads in EVE before loading again.
+
+Check the ship and both stops in EVE. Use **Confirm reconciled** only once the updated stock agrees with the trip. A refresh alone never confirms delivery. If the trip has no manifest or the current view lacks stock details for the trip, check the missing information in EVE. Corporation pickups from working hangars also need this check because the report does not record which working division supplied the load. Tick the extra confirmation only after you have accounted for the load. Use **Undo report** for a mistaken report while the original stock view is still open.
+
+Deleting a profile keeps pending trips. Disconnecting the character deletes the profiles and trips in this installation, including reports made without a saved profile.
 
 ## Personal historical orders
 

@@ -2,6 +2,7 @@ import { EveError, listConnections, readCorporationData } from './eve';
 import { assessCollectedBlueprints, collectedPageFreshness, createBlueprintCollectionReader, validateBlueprintCollectionArgs, type AcceptedBlueprintIdentity } from './blueprint-collection';
 import { projectInventoryAnalyticsPage } from './inventory-analytics';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
+import { isOverviewText } from './overview-summary';
 import type { BlueprintAnalytics } from './blueprint-analytics-types';
 import type { BlueprintCollection, BlueprintCollectionProgress } from './blueprint-collection-types';
 import type { AssetBlueprintRow, BlueprintAssetStage, BlueprintReconciliation, BlueprintReconciliationProgress } from './blueprint-reconciliation-types';
@@ -139,6 +140,7 @@ export function createBlueprintReconciliationReader(dependencies: Dependencies) 
       const pagination = response.pagination;
       if (pagination.kind !== 'page' || pagination.page !== page || ['after', 'before', 'nextFromId', 'nextBeforeId', 'nextFromEvent'].some(key => pagination[key] != null) || pagination.pages !== null && !id(pagination.pages)) { stopReason = 'invalid_page'; failedPage = page; break; }
       if (accepted.length && pagination.pages !== pagesExpected) { stopReason = 'pagination_changed'; failedPage = page; inconsistent = true; break; }
+      if (response.data.length === 0 && pagination.pages !== null && pagination.pages > 1) { stopReason = 'invalid_page'; failedPage = page; break; }
       if (rowsReceived + response.data.length > limit) { stopReason = 'row_limit'; failedPage = page; break; }
       const uniquePage = new Map<number, Raw>(); let malformed = false, conflict = false;
       for (const row of response.data) {
@@ -167,7 +169,7 @@ export function createBlueprintReconciliationReader(dependencies: Dependencies) 
         if (!item || item.categoryId !== 9 && row.is_blueprint_copy === true) { unknown++; continue; }
         if (item.categoryId !== 9) { other++; continue; }
         const name = item.name;
-        if (typeof name !== 'string' || !name || name.length > 512 || name.trim() !== name || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name)) { unknown++; continue; }
+        if (typeof name !== 'string' || !name || name.length > 512 || name.trim() !== name || !isOverviewText(name)) { unknown++; continue; }
         additions.push({ row: assetsOnly.length + additions.length + 1, typeId, name, catalogMapped: true, copyStatus: row.is_blueprint_copy === true ? 'copy' : 'not_copy', quantity: row.quantity as number, isSingleton: row.is_singleton as boolean });
       }
       if (blueprints.blueprints.length + assetsOnly.length + additions.length > limit) { stopReason = 'result_limit'; failedPage = page; break; }

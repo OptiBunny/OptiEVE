@@ -21,6 +21,7 @@ export type CharacterWorkspace = {
   characterId: number;
   generatedAt: string;
   status: 'ready' | 'partial' | 'needs_permission' | 'unavailable' | 'error';
+  recovery?: 'first_batch' | 'review_access' | 'retry';
   coverage: 'complete' | 'partial' | 'unknown' | 'unavailable';
   message: string;
   scope: string;

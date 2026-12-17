@@ -1,19 +1,20 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
 import { inventoryAnalyticsResponse } from './operations-analytics-client';
+import { compareReferenceISK, isReferenceISK } from './inventory-reference-amount';
 import type { InventoryReferenceAnalytics, InventoryReferenceArgs } from './inventory-reference-types';
+
+export { compareReferenceISK };
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), id = count.min(1), rows = count.max(1000), text = z.string().max(2048);
 const date = z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
-const states = ['priced', 'missing_price', 'excluded_blueprint', 'excluded_unknown_type', 'price_unavailable'] as const, pattern = /^(?:0|[1-9]\d{0,34})\.\d{2,324}$/;
-const canonical = (value: string) => value.length <= 360 && pattern.test(value) && (value.split('.')[1].length === 2 || !value.endsWith('0'));
-function decimal(value: string) { if (!canonical(value)) throw new RangeError('Invalid reference amount.'); const [whole, fraction] = value.split('.'); return { units: BigInt(whole + fraction), scale: fraction.length }; }
+const states = ['priced', 'missing_price', 'excluded_blueprint', 'excluded_unknown_type', 'price_unavailable'] as const;
+function decimal(value: string) { if (!isReferenceISK(value)) throw new RangeError('Invalid reference amount.'); const [whole, fraction] = value.split('.'); return { units: BigInt(whole + fraction), scale: fraction.length }; }
 function format(units: bigint, scale: number) { const digits = units.toString().padStart(scale + 1, '0'); return digits.slice(0, -scale) + '.' + digits.slice(-scale).replace(/0+$/, '').padEnd(2, '0'); }
-export function compareReferenceISK(left: string, right: string) { const a = decimal(left), b = decimal(right), scale = Math.max(a.scale, b.scale), first = a.units * 10n ** BigInt(scale - a.scale), second = b.units * 10n ** BigInt(scale - b.scale); return first < second ? -1 : first > second ? 1 : 0; }
 function product(price: string, quantity: number) { const value = decimal(price); return format(value.units * BigInt(quantity), value.scale); }
 function sum(values: string[]) { let units = 0n, scale = 2; for (const value of values) { const next = decimal(value), target = Math.max(scale, next.scale); units = units * 10n ** BigInt(target - scale) + next.units * 10n ** BigInt(target - next.scale); scale = target; } return format(units, scale); }
 const maximum = (1000n * BigInt(Number.MAX_SAFE_INTEGER) ** 2n).toString() + '.00';
-const money = z.string().max(360).refine(value => canonical(value) && compareReferenceISK(value, maximum) <= 0);
+const money = z.string().max(360).refine(value => isReferenceISK(value) && compareReferenceISK(value, maximum) <= 0);
 const freshness = z.strictObject({ state: z.enum(['fresh', 'stale', 'unknown']), retrievedAt: date.nullable(), cacheExpires: date.nullable(), lastModified: date.nullable() });
 const schema = z.strictObject({ generatedAt: date, status: z.enum(['ready', 'partial', 'needs_permission', 'unavailable', 'error']), message: text, basis: z.literal('esi_average_price'), inventory: z.unknown(),
   prices: z.strictObject({ status: z.enum(['available', 'not_requested', 'unavailable', 'error']), message: text, sourceUrl: z.literal('https://esi.evetech.net/markets/prices'), returnedTypes: count.max(100000).nullable(), freshness }),
@@ -47,7 +48,20 @@ export function inventoryReferenceResponse(value: unknown, input: InventoryRefer
   if (r.summary.referenceSubtotalISK !== subtotal || r.summary.pricedTypes !== priced.length || r.summary.pricedRecords !== priced.reduce((total, row) => total + itemMap.get(row.typeId)!.records, 0) || r.summary.zeroAveragePriceTypes !== priced.filter(row => row.averagePriceISK === '0.00').length || r.summary.singletonBearingPricedTypes !== priced.filter(row => itemMap.get(row.typeId)!.singletonRecords > 0).length || prices.status === 'available' && priced.length > prices.returnedTypes!) throw invalid();
   if (states.some((state, index) => { const matches = r.types.filter(row => row.state === state), coverage = r.coverage[index]; return coverage.state !== state || coverage.types !== matches.length || coverage.records !== matches.reduce((total, row) => total + itemMap.get(row.typeId)!.records, 0); })) throw invalid();
   const categories = [...inventory.categories].sort((a, b) => a.categoryId === null ? b.categoryId === null ? 0 : 1 : b.categoryId === null ? -1 : a.categoryId - b.categoryId);
-  if (r.categories.length !== categories.length || categories.some((category, index) => { const row = r.categories[index], members = priced.filter(type => itemMap.get(type.typeId)!.categoryId === category.categoryId); return row.categoryId !== category.categoryId || row.name !== category.name || row.types !== category.typeCount || row.records !== category.records || row.pricedTypes !== members.length || row.pricedRecords !== members.reduce((total, type) => total + itemMap.get(type.typeId)!.records, 0) || row.referenceSubtotalISK !== (members.length ? sum(members.map(type => type.referenceISK!)) : null); })) throw invalid();
+  const membersByCategory = new Map<number | null, typeof priced>();
+  for (const type of priced) {
+    const id = itemMap.get(type.typeId)!.categoryId;
+    const members = membersByCategory.get(id);
+    if (members) members.push(type);
+    else membersByCategory.set(id, [type]);
+  }
+  if (r.categories.length !== categories.length || categories.some((category, index) => {
+    const row = r.categories[index], members = membersByCategory.get(category.categoryId) ?? [];
+    return row.categoryId !== category.categoryId || row.name !== category.name || row.types !== category.typeCount ||
+      row.records !== category.records || row.pricedTypes !== members.length ||
+      row.pricedRecords !== members.reduce((total, type) => total + itemMap.get(type.typeId)!.records, 0) ||
+      row.referenceSubtotalISK !== (members.length ? sum(members.map(type => type.referenceISK!)) : null);
+  })) throw invalid();
   const ready = inventory.status === 'ready' && (items.length === 0 || prices.status === 'available' && fresh.state === 'fresh' && priced.length === items.length);
   if (r.status !== (ready ? 'ready' : 'partial')) throw invalid(); return result;
 }
