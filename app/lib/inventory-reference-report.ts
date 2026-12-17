@@ -1,4 +1,5 @@
 import { readInventoryReference } from './inventory-reference';
+import { compareReferenceISK } from './inventory-reference-amount';
 import type { InventoryReferenceAnalytics } from './inventory-reference-types';
 
 type Inventory = InventoryReferenceAnalytics['inventory'];
@@ -22,12 +23,6 @@ export type InventoryReferenceReport = Omit<InventoryReferenceAnalytics, 'invent
   categoriesOmitted: number | null;
 };
 
-function compareExact(left: string, right: string): number {
-  const [lw, lf] = left.split('.'), [rw, rf] = right.split('.'), scale = Math.max(lf.length, rf.length);
-  const a = BigInt(lw + lf.padEnd(scale, '0')), b = BigInt(rw + rf.padEnd(scale, '0'));
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 /** Whitelist a compact reference briefing; do not return inventory locations. */
 export function projectInventoryReferenceReport(value: InventoryReferenceAnalytics): InventoryReferenceReport {
   const { inventory, summary, prices } = value, { coverage, freshness } = inventory;
@@ -38,9 +33,9 @@ export function projectInventoryReferenceReport(value: InventoryReferenceAnalyti
     return { typeId: row.typeId, name: type.name, categoryId: type.categoryId, categoryName: type.categoryName,
       records: type.records, quantity: String(type.quantity), singletonRecords: type.singletonRecords,
       averagePriceISK: row.averagePriceISK, referenceISK: row.referenceISK };
-  }).sort((a, b) => compareExact(b.referenceISK, a.referenceISK) || a.typeId - b.typeId) : [];
+  }).sort((a, b) => compareReferenceISK(b.referenceISK, a.referenceISK) || a.typeId - b.typeId) : [];
   const categories = available ? value.categories.slice().sort((a, b) =>
-    (a.referenceSubtotalISK === null ? b.referenceSubtotalISK === null ? 0 : 1 : b.referenceSubtotalISK === null ? -1 : compareExact(b.referenceSubtotalISK, a.referenceSubtotalISK)) ||
+    (a.referenceSubtotalISK === null ? b.referenceSubtotalISK === null ? 0 : 1 : b.referenceSubtotalISK === null ? -1 : compareReferenceISK(b.referenceSubtotalISK, a.referenceSubtotalISK)) ||
     (a.categoryId === null ? b.categoryId === null ? 0 : 1 : b.categoryId === null ? -1 : a.categoryId - b.categoryId)) : [];
   return {
     generatedAt: value.generatedAt, status: value.status, message: value.message, basis: value.basis,

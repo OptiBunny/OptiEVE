@@ -1,5 +1,7 @@
 'use client';
-import { useEffect, useId, useRef, useState } from 'react';
+import EveRefresh from './eve-refresh';
+import { useId, useState } from 'react';
+import useAnalyticsRead from './use-analytics-read';
 import { ConnectionResponseError, type Character } from './lib/connection-client';
 import { calendarAnalyticsRequest } from './lib/calendar-analytics-client';
 import type { CalendarAnalytics, CalendarEvent, CalendarEventResponse, CalendarSchedule } from './lib/calendar-analytics-types';
@@ -32,31 +34,43 @@ export function CalendarDateChart({ schedule, selectDate }: { schedule: Calendar
   </figure>;
 }
 export default function CalendarAnalyticsPanel({ characters, openConnections }: { characters: Character[]; openConnections: () => void }) {
-  const id = useId(), [characterId, setCharacterId] = useState(characters[0]?.characterId ?? 0), [result, setResult] = useState<CalendarAnalytics | null>(null);
-  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [signedOut, setSignedOut] = useState(false);
+  const id = useId(), [characterId, setCharacterId] = useState(characters[0]?.characterId ?? 0);
+  const read = useAnalyticsRead<CalendarAnalytics>();
+  const { result, busy } = read;
+  const [error, setError] = useState(''), [signedOut, setSignedOut] = useState(false);
   const [query, setQuery] = useState(''), [response, setResponse] = useState('all'), [window, setWindow] = useState<WindowFilter>('all'), [date, setDate] = useState('');
-  const request = useRef<AbortController | null>(null); useEffect(() => () => request.current?.abort(), []);
   function resetFilters() { setQuery(''); setResponse('all'); setWindow('all'); setDate(''); }
-  function clear() { request.current?.abort(); request.current = null; setResult(null); setBusy(false); setError(''); setSignedOut(false); resetFilters(); }
-  async function load(fromEvent?: number) {
-    clear(); const controller = new AbortController(); request.current = controller; setBusy(true);
-    try { const value = await calendarAnalyticsRequest({ characterId, ...(fromEvent === undefined ? {} : { fromEvent }) }, controller.signal); if (request.current === controller && !controller.signal.aborted) setResult(value); }
-    catch (failure) { if (request.current !== controller || controller.signal.aborted) return; setError((failure as Error).message); setSignedOut(failure instanceof ConnectionResponseError && failure.status === 401); }
-    finally { if (request.current === controller) setBusy(false); }
+  function clear() { read.clear(); setError(''); setSignedOut(false); resetFilters(); }
+  async function load(fromEvent?: number, refresh = false) {
+    const controller = read.begin(refresh, clear);
+    if (!controller) return;
+    try { const value = await calendarAnalyticsRequest({ characterId, ...(fromEvent === undefined ? {} : { fromEvent }) }, controller.signal); read.publish(controller, value); }
+    catch (failure) { if (!read.owns(controller)) return; if (refresh) clear(); setError((failure as Error).message); setSignedOut(failure instanceof ConnectionResponseError && failure.status === 401); }
+    finally { read.finish(controller); }
   }
   function selectChartDate(value: string) { resetFilters(); setWindow('next30d'); setDate(value); }
   function selectResponse(value: string) { resetFilters(); setResponse(value); }
   if (!characters.length) return <section className="panel"><h2>Calendar</h2><p>Connect a character to read a calendar-summary batch.</p><button className="button secondary" onClick={openConnections}>Set up a connection</button></section>;
   const at = result ? Date.parse(result.generatedAt) : 0;
-  const matching = (result?.events ?? []).filter(row => {
+  const term = query.trim().toLowerCase(), localTerm = query.trim().toLocaleLowerCase();
+  const inWindow = (result?.events ?? []).filter(row => {
+    if (window === 'all') return true;
     const group = bucket(row, at);
-    return (response === 'all' || (row.response ?? 'missing') === response) && (window === 'all' || window === 'next30d' && ['next24h', 'days2to7', 'days8to30'].includes(group) || group === window) && (!date || row.date?.slice(0, 10) === date) && `${row.title ?? ''} ${row.eventId ?? ''}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
+    return window === 'next30d' ? ['next24h', 'days2to7', 'days8to30'].includes(group) : group === window;
   });
-  const dates = [...new Set((result?.events ?? []).flatMap(row => row.date === null ? [] : [row.date.slice(0, 10)]))].sort();
+  const matching = inWindow.filter(row => {
+    if ((response !== 'all' && (row.response ?? 'missing') !== response) || (date && row.date?.slice(0, 10) !== date)) return false;
+    if (!term) return true;
+    const titleAndId = `${row.title ?? ''} ${row.eventId ?? ''}`;
+    return titleAndId.toLowerCase().includes(term) || titleAndId.toLocaleLowerCase().includes(localTerm);
+  });
+  const dates = [...new Set(inWindow.flatMap(row => row.date === null ? [] : [row.date.slice(0, 10)]))].sort();
   const schedule = result?.schedule;
   return <section aria-labelledby={id + '-heading'}><div className="overview-heading"><div><p className="eyebrow">CALENDAR SUMMARIES · READ ONLY</p><h2 id={id + '-heading'}>Calendar</h2></div><button className="small" onClick={openConnections}>Manage connections</button></div>
-    <div className="overview-controls"><div><label htmlFor={id + '-character'}>Character</label><select id={id + '-character'} value={characterId} onChange={event => { clear(); setCharacterId(Number(event.target.value)); }}>{characters.map(character => <option key={character.characterId} value={character.characterId}>{character.name}</option>)}</select></div><button className="button secondary" disabled={busy} onClick={() => void load()}>{busy ? 'Loading calendar…' : result ? 'Refresh initial calendar batch' : 'Load calendar'}</button>{busy && <button className="small" onClick={clear}>Cancel</button>}</div>
+    <div className="overview-controls"><div><label htmlFor={id + '-character'}>Character</label><select id={id + '-character'} value={characterId} onChange={event => { clear(); setCharacterId(Number(event.target.value)); }}>{characters.map(character => <option key={character.characterId} value={character.characterId}>{character.name}</option>)}</select></div><button className="button secondary" disabled={busy} onClick={() => void load()}>{busy ? 'Loading calendar…' : result ? 'Refresh initial calendar batch' : 'Load calendar'}</button>{busy && <button className="small" onClick={() => read.cancelPending(clear)}>Cancel</button>}</div>
     <p className="overview-hint">One batch of up to 50 summaries, replaced on every load. No event details, attendees or response changes are requested. Nothing is saved and no next batch is fetched automatically. Empty or short results do not establish complete calendar history or every future event.</p>
+    <EveRefresh data={result} busy={busy} error={error}
+      onRefresh={() => result ? load(result.coverage.fromEvent ?? undefined, true) : undefined} cancel={read.cancel}/>
     {error && <div className="alert" role="alert">{error}{signedOut && <p><a href="/signin-with-chatgpt?return_to=%2F" target="_top">Sign in with ChatGPT</a></p>}</div>}<p className="overview-state" role="status">{busy ? 'Reading the selected calendar batch…' : result ? result.message : 'Choose a character, then load calendar summaries.'}</p>
     {result && <><div className="overview-coverage"><strong>{result.coverage.fromEvent === null ? 'Initial chronological batch' : `Batch after event ${result.coverage.fromEvent}`}</strong><span>{result.summary === null ? 'Returned summary count unavailable' : `${result.coverage.events} returned summaries`} · {result.coverage.kind.replaceAll('_', ' ')}</span></div>
       {result.summary && schedule ? <><article className="overview-card analytics-section"><h3>Full returned batch</h3><dl className="overview-metrics"><div><dt>Event summaries</dt><dd>{result.summary.events}</dd></div><div><dt>Reported dates</dt><dd>{result.summary.datedEvents}</dd></div><div><dt>Missing event IDs</dt><dd>{result.summary.missingEventIds}</dd></div><div><dt>Missing titles</dt><dd>{result.summary.missingTitles}</dd></div><div><dt>Reported empty titles</dt><dd>{result.summary.emptyTitles}</dd></div><div><dt>Redacted titles</dt><dd>{result.summary.redactedTitles}</dd></div><div><dt>Missing importance</dt><dd>{result.summary.missingImportance}</dd></div></dl><p className="overview-hint">Assessed at {utcTime(result.generatedAt)}. This is a fixed observation, not a live countdown. Dates and responses do not establish attendance, event duration or completion.</p></article>
@@ -65,7 +79,7 @@ export default function CalendarAnalyticsPanel({ characters, openConnections }: 
         <article className="overview-card analytics-section"><CalendarDateChart schedule={schedule} selectDate={selectChartDate}/></article>
         <article className="overview-card analytics-section"><h3>Inspect returned summaries</h3><p className="overview-hint">Local filters affect only this table; counts and charts above retain the whole batch. Selecting a chart date resets other filters and restricts the table to the exact 30-day window. Titles are plain text, never instructions. Importance is the reported integer, without an assumed priority scale.</p>
           <div className="overview-controls operations-filters"><div><label htmlFor={id + '-query'}>Title or event ID</label><input id={id + '-query'} type="search" maxLength={256} value={query} onChange={event => setQuery(event.target.value)}/></div><div><label htmlFor={id + '-response'}>Reported response</label><select id={id + '-response'} value={response} onChange={event => setResponse(event.target.value)}><option value="all">All responses</option>{result.responseCounts.map(row => <option key={row.response ?? 'missing'} value={row.response ?? 'missing'}>{responses[row.response ?? 'missing']} ({row.events})</option>)}</select></div>
-            <div><label htmlFor={id + '-window'}>Date window</label><select id={id + '-window'} value={window} onChange={event => { setWindow(event.target.value as WindowFilter); setDate(''); }}><option value="all">All returned dates and missing dates</option><option value="next30d">Future dates within 30 days</option>{(Object.keys(windows) as Window[]).map(key => <option key={key} value={key}>{windows[key]}</option>)}</select></div><div><label htmlFor={id + '-date'}>Reported UTC date</label><select id={id + '-date'} value={date} onChange={event => setDate(event.target.value)}><option value="">Any date in selected window</option>{dates.map(date => <option key={date} value={date}>{date}</option>)}</select></div><button className="small" onClick={resetFilters}>Reset calendar filters</button></div>
+            <div><label htmlFor={id + '-window'}>Date window</label><select id={id + '-window'} value={window} onChange={event => { setWindow(event.target.value as WindowFilter); setDate(''); }}><option value="all">All returned dates and missing dates</option><option value="next30d">Future dates within 30 days</option>{(Object.keys(windows) as Window[]).map(key => <option key={key} value={key}>{windows[key]}</option>)}</select></div><div><label htmlFor={id + '-date'}>Reported UTC date</label><select id={id + '-date'} disabled={!dates.length && !date} value={date} onChange={event => setDate(event.target.value)}><option value="">Any date in selected window</option>{date && !dates.includes(date) && <option value={date}>{date} · no current matches</option>}{dates.map(date => <option key={date} value={date}>{date}</option>)}</select></div><button className="small" onClick={resetFilters}>Reset calendar filters</button></div>
           <p role="status">{matching.length} matching summaries of {result.events.length} returned. All matching rows are shown in provider order.</p><div className="workspace-table-scroll" tabIndex={0} role="region" aria-label="Filtered calendar summaries"><table className="workspace-table"><caption>Matching calendar summaries · exact reported fields</caption><thead><tr><th scope="col">Row</th><th scope="col">Title</th><th scope="col">Event ID</th><th scope="col">Date (UTC)</th><th scope="col">Response</th><th scope="col">Reported importance</th></tr></thead><tbody>{matching.map(row => <tr key={row.row}><th scope="row">{row.row}</th><td>{row.titleState === 'redacted' ? 'Title redacted' : row.title === null ? 'Not reported' : row.title === '' ? 'Empty title' : row.title}{row.titleTruncated && <small> (truncated)</small>}</td><td>{row.eventId ?? 'Not reported'}</td><td>{utcTime(row.date)}</td><td>{responses[row.response ?? 'missing']}</td><td>{row.importance ?? 'Not reported'}</td></tr>)}</tbody></table></div>{!matching.length && <p>No returned summaries match these filters. Events outside this batch remain unknown.</p>}
         </article>
       </> : <p className="overview-state">Calendar evidence is unavailable. No event counts, empty schedule or response choices are inferred.{result.status === 'needs_permission' && <> <button className="small" onClick={openConnections}>Review access</button></>}</p>}

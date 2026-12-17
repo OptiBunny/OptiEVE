@@ -1,12 +1,14 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { isOverviewText } from './overview-summary';
 import type { MarketHistoryArgs, MarketHistoryResponse } from './market-history-types';
 const LIMIT=512*1024,DAY=86400000,MAX=Number.MAX_SAFE_INTEGER;
 const id=z.number().int().min(1).max(MAX),count=z.number().int().min(0).max(MAX);
 const stamp=z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(v=>Number.isFinite(Date.parse(v))&&new Date(v).toISOString()===v);
 const date=z.string().length(10).regex(/^\d{4}-\d{2}-\d{2}$/).refine(v=>Number.isFinite(Date.parse(v+'T00:00:00Z'))&&new Date(v+'T00:00:00Z').toISOString().slice(0,10)===v);
-const decimal=z.string().max(64).regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/),whole=z.string().max(18).regex(/^(?:0|[1-9]\d*)$/),text=z.string().max(2048);
-const schema=z.strictObject({regionId:id,typeId:id,generatedAt:stamp,window:z.strictObject({days:id.max(90),startUTC:date,endExclusiveUTC:date,reportedDays:count.max(90),missingDays:count.max(90)}),rows:z.array(z.strictObject({date,volume:count,orderCount:count,lowestISK:decimal,highestISK:decimal,averageISK:decimal})).max(90),totalReportedVolume:whole,totalReportedOrderCount:whole,averageVolumePerReportedDay:z.string().max(20).regex(/^(?:0|[1-9]\d*)\.\d{2}$/).nullable(),sourceFreshness:z.enum(['fresh','stale','unknown']),sources:z.array(z.strictObject({url:z.string().max(2048),retrievedAt:stamp,cacheExpires:stamp.nullable(),lastModified:stamp.nullable(),cacheControl:z.string().max(256).regex(/^[^\x00-\x1f\x7f]*$/).nullable()})).length(1),limitations:z.array(text).max(20)});
+const decimal=z.string().max(64).regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/),whole=z.string().max(18).regex(/^(?:0|[1-9]\d*)$/);
+const label = (limit: number) => z.string().max(limit).refine(value => value.trim().length > 0 && isOverviewText(value));
+const schema=z.strictObject({regionId:id,typeId:id,generatedAt:stamp,window:z.strictObject({days:id.max(90),startUTC:date,endExclusiveUTC:date,reportedDays:count.max(90),missingDays:count.max(90)}),rows:z.array(z.strictObject({date,volume:count,orderCount:count,lowestISK:decimal,highestISK:decimal,averageISK:decimal})).max(90),totalReportedVolume:whole,totalReportedOrderCount:whole,averageVolumePerReportedDay:z.string().max(20).regex(/^(?:0|[1-9]\d*)\.\d{2}$/).nullable(),sourceFreshness:z.enum(['fresh','stale','unknown']),sources:z.array(z.strictObject({url:z.string().max(2048),retrievedAt:stamp,cacheExpires:stamp.nullable(),lastModified:stamp.nullable(),cacheControl:label(256).nullable()})).length(1),limitations:z.array(label(2048)).max(20)});
 const invalid=()=>new ConnectionResponseError('The regional market history could not be validated safely. Load it again.');
 function selection(value:unknown):Required<MarketHistoryArgs>{
  const fail=()=>new ConnectionResponseError('Choose public region and item IDs, and 1–90 days.');

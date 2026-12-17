@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { isOverviewText } from './overview-summary';
 import type { CharacterAnalytics, CharacterAnalyticsRequest, CharacterSkillGroup, CharacterSkillsAnalytics } from './character-analytics-types';
 import type { WalletAnalytics, WalletAnalyticsArgs, WalletActivityBucket, WalletActivityTotals } from './wallet-analytics-types';
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const id = count.min(1);
 const text = z.string().max(2048);
-const name = z.string().min(1).max(512).refine(value => !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value));
+const name = z.string().min(1).max(512).refine(value => value === value.trim() && isOverviewText(value));
 const date = z.string().max(64).refine(value => {
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
   const wall = match ? Date.parse(match[1] + 'Z') : NaN;
@@ -91,11 +92,16 @@ export function characterAnalyticsResponse(value: unknown, args: CharacterAnalyt
   if (result.status !== expectedStatus || result.skills.data && !skillSummariesMatch(result.skills.data)) throw invalid();
   if (result.queue.data) {
     const queue = result.queue.data, entries = queue.entries;
+    const names = new Map<number, string>();
+    for (const skill of result.skills.data?.skills ?? []) names.set(skill.typeId, skill.name);
     // Independently reconstruct the six disjoint buckets and chart dates from
     // validated entries; a plausible but inconsistent schedule must not render.
     const expected = { elapsedEntries: 0, next24hEntries: 0, days2To7Entries: 0, days8To30Entries: 0, laterEntries: 0, missingFinishEntries: 0 };
     const daily = new Map<string, number>();
     for (const row of entries) {
+      const knownName = names.get(row.typeId);
+      if (knownName !== undefined && knownName !== row.name) throw invalid();
+      names.set(row.typeId, row.name);
       if (row.finishAt === null) { expected.missingFinishEntries++; continue; }
       const finish = Date.parse(row.finishAt), remaining = finish - generated;
       if (remaining <= 0) expected.elapsedEntries++;

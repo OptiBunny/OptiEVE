@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { displayTextPrefix } from './overview-summary';
 import type { MailAnalytics, MailAnalyticsArgs, MailFreshness, MailText } from './mail-analytics-types';
 
 const id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const timestamp = z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
 const date = z.string().length(10).regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => Number.isFinite(Date.parse(value + 'T00:00:00.000Z')) && new Date(value + 'T00:00:00.000Z').toISOString().slice(0, 10) === value);
-const safeText = (points: number) => z.string().max(points * 2).refine(value => Array.from(value).length <= points && !/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(value) && !Array.from(value).some(character => character.length === 1 && /[\ud800-\udfff]/.test(character)));
+const safeText = (points: number) => z.string().max(points * 2).refine(value => displayTextPrefix(value, points)?.truncated === false);
 const display = (points: number) => z.strictObject({ text: safeText(points).nullable(), state: z.enum(['missing', 'reported', 'redacted']), truncated: z.boolean() });
 const text = z.string().max(2048), status = z.enum(['ready', 'partial', 'needs_permission', 'unavailable', 'error']);
 const freshness = z.strictObject({ state: z.enum(['fresh', 'stale', 'unknown']), retrievedAt: timestamp.nullable(), cacheExpires: timestamp.nullable(), lastModified: timestamp.nullable() });

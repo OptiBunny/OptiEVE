@@ -150,6 +150,9 @@ export function createBlueprintCollectionReader(dependencies: Dependencies) {
       let projected: BlueprintAnalytics;
       try { projected = projectBlueprintAnalyticsPage({ ...args, entity: 'corporation', page }, { ...response, data: [...pageRows.values()] }, now()); }
       catch { stopReason = 'invalid_page'; failedPage = page; break; }
+      if (response.data.length === 0 && projected.coverage.pages !== null && projected.coverage.pages > 1) {
+        stopReason = 'invalid_page'; failedPage = page; break;
+      }
       if (accepted.length && projected.coverage.pages !== pagesExpected) { stopReason = 'pagination_changed'; failedPage = page; inconsistent = true; break; }
       if (projected.freshness.lastModified !== null && snapshot !== null && projected.freshness.lastModified !== snapshot) { stopReason = 'snapshot_changed'; failedPage = page; inconsistent = true; break; }
       const rawRows = [...pageRows.values()];

@@ -1,4 +1,5 @@
 'use client';
+import EveRefresh from './eve-refresh';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Character } from './lib/connection-client';
@@ -13,6 +14,11 @@ type Mode = 'assess' | 'compare' | 'plan';
 type ContextDraft = { characterId: string; entity: 'character' | 'corporation'; wallet: string; hangars: string; region: string; station: string; system: string; structure: string; useStock: boolean; locations: string; reviewed: boolean; orders: string; privatePages: string; marketPages: string };
 type JobDraft = { key: string; type: string; source: 'owned' | 'prospective'; item: string; page: string; runs: string; me: string; multiplier: string; kind: 'original' | 'copy' | 'unknown'; remaining: string; blueprintAccess: boolean; facilityAccess: boolean; sale: Record<keyof ManufacturingPlan['sale'], string>; job: Record<keyof ManufacturingPlan['job'], string>; overhead: Record<keyof ManufacturingPlan['overhead'], string> };
 type Result = Exclude<ManufacturingResponse, ManufacturingSearchResponse | ManufacturingBlueprintResponse | ManufacturingCatalogResponse>;
+
+function blueprintSlice(data: ManufacturingBlueprintResponse, index: number) {
+  const last = Math.max(0, Math.ceil(data.items.length / 100) - 1);
+  return { data, index: Math.max(0, Math.min(index, last)) };
+}
 const money = (value: string | null) => value === null ? 'Unknown' : `${value.replace(/\B(?=(\d{3})+(?!\d))/g, ',')} ISK`;
 const quantity = (value: number | null) => value === null ? 'Unknown' : value.toLocaleString();
 const contextDraft = (demo: boolean, characterId = ''): ContextDraft => ({ characterId: demo ? String(demoContext.characterId) : characterId, entity: 'character', wallet: '1', hangars: '1', region: demo ? String(demoContext.marketRegionId) : '', station: demo ? String(demoContext.marketStationId) : '', system: demo ? String(demoContext.manufacturingSystemId) : '', structure: '', useStock: demo, locations: demo ? '60000001' : '', reviewed: demo, orders: '', privatePages: '3', marketPages: '2' });
@@ -116,11 +122,39 @@ function ManufacturingWorkspace({ characters: available, openConnections, demo }
   const [mode, setMode] = useState<Mode>('assess'), [scenario, setScenario] = useState<DemoScenario>('complete');
   const [jobs, setJobs] = useState<JobDraft[]>(() => [blankJob('job-1', demo)]), nextKey = useRef(2);
   const [activeJob, setActiveJob] = useState('job-1'), [query, setQuery] = useState(demo ? 'Demo' : ''), [page, setPage] = useState('1');
-  const [search, setSearch] = useState<ManufacturingSearchResponse | null>(null), [blueprints, setBlueprints] = useState<ManufacturingBlueprintResponse | null>(null), [localPage, setLocalPage] = useState(0);
-  const [catalog, setCatalog] = useState<ManufacturingCatalogResponse | null>(null), [result, setResult] = useState<Result | null>(null), [busy, setBusy] = useState<string | null>(null), [error, setError] = useState('');
-  const generation = useRef(0), pending = useRef<AbortController | null>(null);
-  const clear = useCallback(() => { generation.current++; pending.current?.abort(); pending.current = null; setBusy(null); setResult(null); setSearch(null); setBlueprints(null); setCatalog(null); setLocalPage(0); setError(''); }, []);
-  useEffect(() => { const request = pending; return () => { request.current?.abort(); }; }, []);
+  const [search, setSearch] = useState<ManufacturingSearchResponse | null>(null);
+  const [picker, setPicker] = useState<ReturnType<typeof blueprintSlice> | null>(null);
+  const blueprints = picker?.data ?? null, localPage = picker?.index ?? 0;
+  const [catalog, setCatalog] = useState<ManufacturingCatalogResponse | null>(null), [error, setError] = useState('');
+  const [running, setRunning] = useState<{ label: string; controller: AbortController } | null>(null);
+  const busy = running?.label;
+  const [snapshot, setSnapshot] = useState<{ value: Result; expired: boolean } | null>(null);
+  const result = snapshot?.value ?? null;
+  const cards = !result ? [] : result.operation === 'assess' ? [result.assessment] : result.operation === 'compare' ? result.candidates : result.jobs;
+  const quoteDeadline = Math.min(...cards.map(card => card.quoteValidUntil === null ? Infinity : Date.parse(card.quoteValidUntil)));
+  const generation = useRef(0), pending = useRef<AbortController | null>(null), mounted = useRef(true);
+  const [version, setVersion] = useState(0);
+  const accepted = useRef<{ request: ManufacturingRequest; label: string; data: ManufacturingResponse } | null>(null);
+  const invalidate = useCallback(() => {
+    accepted.current = null;
+    pending.current?.abort();
+    pending.current = null;
+  }, []);
+  const clear = useCallback(() => {
+    setVersion(++generation.current);
+    invalidate();
+    setRunning(null); setSnapshot(null); setSearch(null); setPicker(null); setCatalog(null); setError('');
+  }, [invalidate]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; invalidate(); };
+  }, [invalidate]);
+  function canSubmit() {
+    return mounted.current && version === generation.current && !running && !pending.current;
+  }
+  function cancel() {
+    if (running && running.controller === pending.current) clear();
+  }
   const editContext = <K extends keyof ContextDraft>(key: K, value: ContextDraft[K]) => {
     clear();
     setContext(previous => {
@@ -139,16 +173,52 @@ function ManufacturingWorkspace({ characters: available, openConnections, demo }
     if (value === mode) return;
     clear(); setMode(value); setJobs([blankJob('job-1', demo)]); setActiveJob('job-1'); setPage('1');
   }
-  async function run(request: ManufacturingRequest, label: string) {
-    clear(); const controller = new AbortController(), token = generation.current; pending.current = controller; setBusy(label);
-    try { const response = demo ? await manufacturingDemoRequest(request, scenario, controller.signal) : await manufacturingRequest(request, controller.signal); if (token !== generation.current || controller.signal.aborted) return;
-      if (response.operation === 'search') setSearch(response); else if (response.operation === 'blueprints') setBlueprints(response); else if (response.operation === 'catalog') setCatalog(response); else setResult(response);
-    } catch (cause) { if (token === generation.current && !controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Manufacturing could not be loaded.'); }
-    finally { if (token === generation.current) { setBusy(null); pending.current = null; } }
+  async function run(request: ManufacturingRequest, label: string, automatic = false) {
+    if (!automatic) {
+      if (!canSubmit()) return;
+      clear();
+    }
+    const controller = new AbortController();
+    pending.current = controller;
+    setRunning({ label, controller });
+    try { const response = demo ? await manufacturingDemoRequest(request, scenario, controller.signal) : await manufacturingRequest(request, controller.signal); if (pending.current !== controller || controller.signal.aborted) return;
+      accepted.current = { request, label, data: response };
+      if (response.operation === 'search') setSearch(response);
+      else if (response.operation === 'blueprints') {
+        setPicker(current => blueprintSlice(response, current?.index ?? 0));
+      } else if (response.operation === 'catalog') setCatalog(response);
+      else setSnapshot({ value: response, expired: false });
+    } catch (cause) { if (pending.current === controller && !controller.signal.aborted) {
+      if (automatic) clear();
+      setError(cause instanceof Error ? cause.message : 'Manufacturing could not be loaded.');
+    } }
+    finally {
+      if (pending.current === controller) {
+        // A refresh replaces the picker or result without editing the draft.
+        // Retire controls that reference the previous response as well.
+        setVersion(++generation.current);
+        setRunning(null); pending.current = null;
+      }
+    }
   }
-  const attempt = (action: () => void) => { try { action(); } catch (cause) { clear(); setError(cause instanceof Error ? cause.message : 'Check the selected inputs.'); } };
+  function attempt(action: () => void) {
+    if (!canSubmit()) return;
+    try { action(); } catch (cause) { clear(); setError(cause instanceof Error ? cause.message : 'Check the selected inputs.'); }
+  }
   function assess() { attempt(() => { const selected = readContext(context), selectedJobs = jobs.map(readJob); if (mode === 'assess') { const { key: _key, ...job } = selectedJobs[0]; void _key; void run({ operation: 'assess', input: { ...selected, ...job } }, 'Assessing job'); } else void run({ operation: mode, input: { context: selected, jobs: selectedJobs } }, mode === 'compare' ? 'Comparing candidates' : 'Building production plan'); }); }
-  function applyBlueprint(type: number, owned?: ManufacturingBlueprintResponse['items'][number]) { const target = jobs.find(job => job.key === activeJob) ?? jobs[0]; editJob(target.key, { type: String(type), source: owned ? 'owned' : 'prospective', item: owned ? String(owned.itemId) : '', page: owned ? String(blueprints?.page ?? 1) : '1', kind: owned?.kind ?? 'unknown', remaining: owned?.remainingRuns === null || owned?.remainingRuns === undefined ? '' : String(owned.remainingRuns), me: owned?.materialEfficiency === null || owned?.materialEfficiency === undefined ? target.me : String(owned.materialEfficiency), blueprintAccess: false }); }
+  function applyBlueprint(type: number, owned?: ManufacturingBlueprintResponse['items'][number]) {
+    if (!canSubmit()) return;
+    const target = jobs.find(job => job.key === activeJob) ?? jobs[0]; editJob(target.key, { type: String(type), source: owned ? 'owned' : 'prospective', item: owned ? String(owned.itemId) : '', page: owned ? String(blueprints?.page ?? 1) : '1', kind: owned?.kind ?? 'unknown', remaining: owned?.remainingRuns === null || owned?.remainingRuns === undefined ? '' : String(owned.remainingRuns), me: owned?.materialEfficiency === null || owned?.materialEfficiency === undefined ? target.me : String(owned.materialEfficiency), blueprintAccess: false }); }
+  function moveSlice(step: -1 | 1) {
+    if (busy) return;
+    setPicker(current => current && current === picker ? blueprintSlice(current.data, current.index + step) : current);
+  }
+  const refreshData = result ?? blueprints;
+  function refresh() {
+    const current = accepted.current;
+    if (!current || current.data !== refreshData || busy || pending.current) return;
+    return run(current.request, current.label, true);
+  }
   const noOwner = !available.length;
   return <section className="manufacturing-workspace" aria-label={demo ? 'Synthetic manufacturing demo' : 'Manufacturing workspace'}>
     <div className="manufacturing-heading"><div><p className="eyebrow">Plan before you build</p><h2>Manufacturing</h2><p>Assess one blueprint, compare alternatives, or combine jobs with one shared budget.</p></div><span className="manufacturing-badge">{demo ? 'Synthetic demo' : 'Read only'}</span></div>
@@ -166,11 +236,23 @@ function ManufacturingWorkspace({ characters: available, openConnections, demo }
     <fieldset className="manufacturing-section"><legend>2 · Choose blueprints</legend><div className="manufacturing-grid"><Field id="manufacturing-search" label="Product name" value={query} onChange={value => { clear(); setQuery(value); }} numeric={false} hint={demo ? 'Try “Demo”, “cargo” or “sensor”.' : 'Search the pinned public recipe catalog.'} /><label className="manufacturing-field" htmlFor="manufacturing-target"><span>Apply selection to</span><select id="manufacturing-target" value={activeJob} onChange={event => { clear(); setActiveJob(event.target.value); }}>{jobs.map((job, index) => <option value={job.key} key={job.key}>Job {index + 1}{job.type ? ` · blueprint ${job.type}` : ''}</option>)}</select></label></div><div className="manufacturing-actions"><button type="button" className="small" disabled={!!busy || !query.trim()} onClick={() => void run({ operation: 'search', query: query.trim(), limit: 20 }, 'Searching recipes')}>Search recipes</button><button type="button" className="small" disabled={!!busy} onClick={() => void run({ operation: 'catalog' }, 'Checking catalog')}>Check catalog version</button></div>
     {catalog && <div className="manufacturing-notice" role="status"><Status value={catalog.status} /><p>Pinned build {catalog.pinnedBuild} · Latest {catalog.latestBuild ?? 'unknown'}</p><p>{catalog.message}</p></div>}
     {search && <div className="manufacturing-picker" aria-label="Recipe search results"><p>{search.totalMatches} matching products. Selecting a recipe does not establish ownership.</p>{search.items.map(item => <div key={item.typeId}><span>{item.name}</span>{item.blueprintTypeIds.map(id => <button className="small" type="button" key={id} onClick={() => applyBlueprint(id)}>Use blueprint {id}</button>)}</div>)}{search.nextOffset !== null && <button type="button" className="small" onClick={() => void run({ operation: 'search', query: search.query, offset: search.nextOffset!, limit: 20 }, 'Searching next recipes')}>Next recipe results</button>}</div>}
-    <details><summary>Browse an owned blueprint page</summary><div className="manufacturing-inline"><Field id="manufacturing-blueprint-page" label="ESI blueprint page" value={page} onChange={value => { clear(); setPage(value); }} /><button type="button" className="small" disabled={!!busy || noOwner} onClick={() => attempt(() => void run({ operation: 'blueprints', characterId: integer(context.characterId, 'Character'), resourceEntity: context.entity, page: integer(page, 'Blueprint page', 1, 500) }, 'Loading owned blueprints'))}>Load owned blueprints</button></div>{blueprints && <div className="manufacturing-picker" aria-label="Owned blueprint results"><p>ESI page {blueprints.page} of {blueprints.pages ?? 'unknown'} · {blueprints.coverage} · {blueprints.items.length} records. Only this page was loaded.</p>{blueprints.items.slice(localPage * 100, (localPage + 1) * 100).map(item => <div key={item.itemId}><span>{item.name}<small>{item.kind} · ME {item.materialEfficiency ?? 'unknown'} · {item.remainingRuns === null ? 'copy runs unknown / not applicable' : `${item.remainingRuns} copy runs`}</small></span><button type="button" className="small" onClick={() => applyBlueprint(item.typeId, item)}>Use owned blueprint {item.itemId}</button></div>)}{blueprints.items.length === 0 && <p>No blueprints returned for this page.</p>}<div className="manufacturing-actions">{localPage > 0 && <button type="button" className="small" onClick={() => setLocalPage(value => value - 1)}>Previous 100 rows</button>}{(localPage + 1) * 100 < blueprints.items.length && <button type="button" className="small" onClick={() => setLocalPage(value => value + 1)}>Next 100 rows</button>}{(blueprints.pages === null || blueprints.page < blueprints.pages) && <button type="button" className="small" onClick={() => { setPage(String(blueprints.page + 1)); void run({ operation: 'blueprints', characterId: blueprints.characterId, resourceEntity: blueprints.resourceEntity, page: blueprints.page + 1 }, 'Loading next blueprint page'); }}>Load next ESI page</button>}</div></div>}</details></fieldset>
+    <details><summary>Browse an owned blueprint page</summary><div className="manufacturing-inline"><Field id="manufacturing-blueprint-page" label="ESI blueprint page" value={page} onChange={value => { clear(); setPage(value); }} /><button type="button" className="small" disabled={!!busy || noOwner} onClick={() => attempt(() => void run({ operation: 'blueprints', characterId: integer(context.characterId, 'Character'), resourceEntity: context.entity, page: integer(page, 'Blueprint page', 1, 500) }, 'Loading owned blueprints'))}>Load owned blueprints</button></div>{blueprints && <div className="manufacturing-picker" aria-label="Owned blueprint results"><p>ESI page {blueprints.page} of {blueprints.pages ?? 'unknown'} · {blueprints.coverage} · {blueprints.items.length} records. Only this page was loaded.</p>{blueprints.items.slice(localPage * 100, (localPage + 1) * 100).map(item => <div key={item.itemId}><span>{item.name}<small>{item.kind} · ME {item.materialEfficiency ?? 'unknown'} · {item.remainingRuns === null ? 'copy runs unknown / not applicable' : `${item.remainingRuns} copy runs`}</small></span><button type="button" className="small" disabled={!!busy} onClick={() => applyBlueprint(item.typeId, item)}>Use owned blueprint {item.itemId}</button></div>)}{blueprints.items.length === 0 && <p>No blueprints returned for this page.</p>}<div className="manufacturing-actions">{localPage > 0 && <button type="button" className="small" disabled={!!busy} onClick={() => moveSlice(-1)}>Previous 100 rows</button>}{(localPage + 1) * 100 < blueprints.items.length && <button type="button" className="small" disabled={!!busy} onClick={() => moveSlice(1)}>Next 100 rows</button>}{(blueprints.pages === null || blueprints.page < blueprints.pages) && <button type="button" className="small" disabled={!!busy} onClick={() => { if (!canSubmit()) return; setPage(String(blueprints.page + 1)); void run({ operation: 'blueprints', characterId: blueprints.characterId, resourceEntity: blueprints.resourceEntity, page: blueprints.page + 1 }, 'Loading next blueprint page'); }}>Load next ESI page</button>}</div></div>}</details></fieldset>
     <fieldset className="manufacturing-section"><legend>3 · Job assumptions</legend><p className="manufacturing-note">Blank fees and costs stay unknown. Enter zero explicitly where a cost does not apply. Rates use fractions: 0.04 means 4%. All costs are totals for that job.</p>{jobs.map((job, index) => <JobEditor key={job.key} job={job} index={index} onChange={patch => editJob(job.key, patch)} onRemove={jobs.length > 1 ? () => { clear(); setJobs(previous => previous.filter(item => item.key !== job.key)); if (activeJob === job.key) setActiveJob(jobs.find(item => item.key !== job.key)!.key); } : undefined} />)}{mode !== 'assess' && <button type="button" className="small" disabled={jobs.length >= 5} onClick={() => { clear(); const key = `job-${nextKey.current++}`, added = blankJob(key, demo); if (demo) { const fixture = jobs.length % 3; added.type = String(10001 + fixture); added.item = String(70000001 + fixture); added.kind = fixture === 1 ? 'copy' : 'original'; added.remaining = fixture === 1 ? '3' : ''; } setJobs(previous => [...previous, added]); setActiveJob(key); }}>Add {mode === 'compare' ? 'candidate' : 'job'} ({jobs.length}/5)</button>}</fieldset>
-    <div className="manufacturing-submit"><div><p>{mode === 'assess' ? 'One job, with explicit inputs and bounded evidence.' : mode === 'compare' ? 'Alternatives each use the same resources independently. Comparison does not reserve a shared budget.' : 'Jobs allocate stock, blueprint copy runs, market depth and wallet only once, in this order.'}</p><small>No game actions. No automatic refresh. This workspace clears when you leave it.</small></div><button className="small manufacturing-primary" type="button" disabled={!!busy || noOwner} onClick={assess}>{mode === 'assess' ? 'Assess job' : mode === 'compare' ? 'Compare candidates' : 'Build production plan'}</button><button type="button" className="small" onClick={() => { clear(); setContext(contextDraft(demo, firstId ? String(firstId) : '')); setJobs([blankJob('job-1', demo)]); setActiveJob('job-1'); setQuery(demo ? 'Demo' : ''); setPage('1'); }}>Reset workspace</button></div>
-    <div aria-live="polite" aria-atomic="true">{busy && <p className="manufacturing-notice" role="status">{busy}… <button type="button" className="small" onClick={clear}>Cancel request</button></p>}{error && <p className="manufacturing-error" role="alert">{error}</p>}</div>
-    {result && <section className="manufacturing-results" aria-label="Manufacturing results"><div className="manufacturing-result-heading"><h2>{result.operation === 'assess' ? 'Job assessment' : result.operation === 'compare' ? 'Candidate comparison' : 'Production plan'}</h2><p>Snapshot {new Date(result.generatedAt).toLocaleString()} · {demo ? 'synthetic evidence' : 'on-demand evidence'}</p></div><Results result={result} jobs={jobs} /></section>}
+    <div className="manufacturing-submit"><div><p>{mode === 'assess' ? 'One job, with explicit inputs and bounded evidence.' : mode === 'compare' ? 'Alternatives each use the same resources independently. Comparison does not reserve a shared budget.' : 'Jobs allocate stock, blueprint copy runs, market depth and wallet only once, in this order.'}</p><small>No game actions. {demo ? 'The demo uses fixed examples.' : 'Loaded results refresh when EVE’s cache expires.'} Leaving this workspace clears the results.</small></div><button className="small manufacturing-primary" type="button" disabled={!!busy || noOwner} onClick={assess}>{mode === 'assess' ? 'Assess job' : mode === 'compare' ? 'Compare candidates' : 'Build production plan'}</button><button type="button" className="small" onClick={() => { clear(); setContext(contextDraft(demo, firstId ? String(firstId) : '')); setJobs([blankJob('job-1', demo)]); setActiveJob('job-1'); setQuery(demo ? 'Demo' : ''); setPage('1'); }}>Reset workspace</button></div>
+    {!demo && <EveRefresh data={refreshData} busy={!!busy} error={error}
+      validUntil={quoteDeadline} onExpire={() => setSnapshot(current =>
+        current && current.value === result && !current.expired ? { ...current, expired: true } : current)}
+      onRefresh={refresh}
+      cancel={() => pending.current?.abort()}/>}
+    <div aria-live="polite" aria-atomic="true">{busy && <p className="manufacturing-notice" role="status">{busy}… <button type="button" className="small" onClick={cancel}>Cancel request</button></p>}{error && <p className="manufacturing-error" role="alert">{error}</p>}</div>
+    {result && <section className="manufacturing-results" aria-label="Manufacturing results"><div className="manufacturing-result-heading"><h2>{result.operation === 'assess' ? 'Job assessment' : result.operation === 'compare' ? 'Candidate comparison' : 'Production plan'}</h2><p>Snapshot {new Date(result.generatedAt).toLocaleString()} · {demo ? 'synthetic evidence' : 'EVE read'}</p></div>
+      {snapshot?.expired
+        ? <p className="manufacturing-notice" role="status">A market order used for this estimate has expired. Run the calculation again for current prices. Your inputs are unchanged.</p>
+        : <>
+          {Number.isFinite(quoteDeadline) && <p className="manufacturing-note">Earliest included order expiry · <time dateTime={new Date(quoteDeadline).toISOString()}>{new Date(quoteDeadline).toLocaleString()}</time></p>}
+          <Results result={result} jobs={jobs} />
+        </>}
+    </section>}
   </section>;
 }
 

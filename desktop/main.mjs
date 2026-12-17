@@ -95,6 +95,8 @@ async function start() {
       void win.loadURL(localOrigin + path).then(() => win.focus()).catch(() => {});
     },
   });
+  // Stop open-view reads even when process shutdown is delayed.
+  win.once('closed', () => service.close());
   app.once('will-quit', () => service.close());
   local.protocol.handle('optieve', async request => {
     try {

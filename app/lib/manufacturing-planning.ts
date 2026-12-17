@@ -127,33 +127,20 @@ function allocate(prepared: ManufacturingPreparedAssessment[], assessments: Manu
     }
     allocatedMaterials.push(rows);
   }
-  // The same physical blueprint cannot be both a copy and an original across
-  // selected pages. Page changes are not an atomic snapshot; disagreement is
-  // unknown evidence, never another pool of runs.
-  const blueprintSnapshots = new Map<number, { signature: string; consistent: boolean }>();
-  for (let i = 0; i < prepared.length; i++) {
-    const p = prepared[i]; if (p.args.blueprintSource !== 'owned') continue;
-    const bp = assessments[i].estimate.assumptions.blueprint;
-    const signature = JSON.stringify([p.recipe.blueprintTypeId, bp.kind, bp.remainingRuns, assessments[i].estimate.assumptions.materialEfficiency]);
-    const previous = blueprintSnapshots.get(p.args.blueprintItemId!);
-    if (previous) previous.consistent &&= bp.accessConfirmed && signature === previous.signature;
-    else blueprintSnapshots.set(p.args.blueprintItemId!, { signature, consistent: bp.accessConfirmed });
-  }
-  const copies = new Map<number, { remaining: number; total: number; verified: boolean; blueprintTypeId: number }>();
+  const copies = new Map<number, { remaining: number; total: number }>();
   for (let i = 0; i < prepared.length; i++) {
     const p = prepared[i], bp = assessments[i].estimate.assumptions.blueprint;
-    if (p.args.blueprintSource !== 'owned' || bp.kind !== 'copy') continue;
+    if (p.args.blueprintSource !== 'owned' || bp.kind !== 'copy' || !bp.accessConfirmed || !integer(bp.remainingRuns)) continue;
     const previous = copies.get(p.args.blueprintItemId!);
-    const verified = bp.accessConfirmed && integer(bp.remainingRuns) && blueprintSnapshots.get(p.args.blueprintItemId!)?.consistent === true;
-    if (!previous) copies.set(p.args.blueprintItemId!, { remaining: bp.remainingRuns ?? 0, total: p.plan.runs, verified, blueprintTypeId: p.recipe.blueprintTypeId });
-    else { previous.total = addQuantity(previous.total, p.plan.runs); previous.verified &&= verified && previous.remaining === bp.remainingRuns && previous.blueprintTypeId === p.recipe.blueprintTypeId; }
+    if (!previous) copies.set(p.args.blueprintItemId!, { remaining: bp.remainingRuns, total: p.plan.runs });
+    else previous.total = addQuantity(previous.total, p.plan.runs);
   }
   const usedRuns = new Map<number, number>();
   const copyRuns: CopyAllocation[] = prepared.map((p, i) => {
     const bp = assessments[i].estimate.assumptions.blueprint, requested = p.plan.runs;
-    if (bp.kind === 'original' && bp.accessConfirmed && blueprintSnapshots.get(p.args.blueprintItemId!)?.consistent === true) return { status: 'not-applicable', requested, available: null, allocated: null, overcommitted: false };
+    if (bp.kind === 'original' && bp.accessConfirmed) return { status: 'not-applicable', requested, available: null, allocated: null, overcommitted: false };
     const entry = copies.get(p.args.blueprintItemId!);
-    if (!entry?.verified || bp.kind !== 'copy') return { status: 'unavailable', requested, available: null, allocated: null, overcommitted: null };
+    if (!entry || bp.kind !== 'copy' || !bp.accessConfirmed) return { status: 'unavailable', requested, available: null, allocated: null, overcommitted: null };
     const used = usedRuns.get(p.args.blueprintItemId!) ?? 0, amount = Math.min(requested, Math.max(0, entry.remaining - used));
     usedRuns.set(p.args.blueprintItemId!, used + amount);
     return { status: entry.total > entry.remaining ? 'overcommitted' : 'verified', requested, available: entry.remaining, allocated: amount, overcommitted: entry.total > entry.remaining };
@@ -213,8 +200,33 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
     const finalize = (item: ManufacturingPreparedAssessment, at: number) => finalizeManufacturingAssessment(item, at, clock.latestObservedAt);
     for (const job of input.jobs) { const fields = Object.fromEntries(Object.entries(job).filter(([key]) => key !== 'key')); await assess(user, { ...input.context, ...fields }, { signal }); request.check(); assertBounds(prepared); }
     if (prepared.length !== input.jobs.length) throw new EveError('The manufacturing evidence could not be prepared completely.', 502);
+    // A physical item must agree across selected pages before jobs can use
+    // its efficiency or copy capacity, including in separate comparisons.
+    function reconcile(at: number): { snapshots: ManufacturingPreparedAssessment[]; assessments: ManufacturingAssessment[] } {
+      const assessments = prepared.map(item => finalize(item, at));
+      const blueprintSnapshots = new Map<number, { signature: string; consistent: boolean; shared: boolean }>();
+      for (let i = 0; i < prepared.length; i++) {
+        const p = prepared[i]; if (p.args.blueprintSource !== 'owned') continue;
+        const bp = assessments[i].estimate.assumptions.blueprint;
+        const signature = JSON.stringify([p.recipe.blueprintTypeId, bp.kind, bp.remainingRuns, assessments[i].estimate.assumptions.materialEfficiency]);
+        const previous = blueprintSnapshots.get(p.args.blueprintItemId!);
+        if (previous) { previous.shared = true; previous.consistent &&= bp.accessConfirmed && signature === previous.signature; }
+        else blueprintSnapshots.set(p.args.blueprintItemId!, { signature, consistent: bp.accessConfirmed, shared: false });
+      }
+      const snapshots = prepared.map(item => {
+        if (item.args.blueprintSource !== 'owned') return item;
+        const entry = blueprintSnapshots.get(item.args.blueprintItemId!);
+        if (!entry?.shared || entry.consistent) return item;
+        return { ...item,
+          plan: { ...item.plan, blueprint: { kind: 'unknown' as const, accessConfirmed: false }, materialEfficiency: item.args.plan.materialEfficiency },
+          issues: [...item.issues, 'The same blueprint could not be verified consistently across jobs. Each job uses its requested material efficiency.'],
+        };
+      });
+      const affected = snapshots.map((item, i) => item !== prepared[i] ? finalize(item, at) : assessments[i]);
+      return { snapshots, assessments: affected };
+    }
     if (!combined) {
-      const completedAt = now(), assessments = prepared.map(item => finalize(item, completedAt)); request.check();
+      const completedAt = now(), assessments = reconcile(completedAt).assessments; request.check();
       const alternatives = assessments.map((assessment, index) => ({ key: input.jobs[index].key, assessment, rank: null as number | null }));
       const ranked = alternatives.filter(item => item.assessment.currentRecipeVerified && item.assessment.estimate.eligibility.readiness === 'conditional' && item.assessment.estimate.instantSale.complete && cents(item.assessment.estimate.instantSale.economicProfitISK) !== null)
         .sort((a, b) => { const left = cents(a.assessment.estimate.instantSale.economicProfitISK)!, right = cents(b.assessment.estimate.instantSale.economicProfitISK)!; return left === right ? 0 : left > right ? -1 : 1; });
@@ -223,9 +235,9 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
         rankingBasis: 'Descending modeled instant-sale economic profit for complete, conditional individual alternatives. Negative values remain losses. Unconfirmed or blocked alternatives are unranked.',
         conditions: ['Alternatives independently reuse the selected stock, wallet, copy runs and current book. This comparison never establishes joint affordability or reserves market fills.', 'Estimates compare selected batch sizes, not profit per hour, execution probability or future prices.'] };
     }
-    const allocationAt = now();
-    let assessments = prepared.map(item => finalize(item, allocationAt));
-    const allocation = allocate(prepared, assessments), outputs = new Map<number, { typeId: number; name: string; quantity: number }>();
+    const initial = reconcile(now());
+    let assessments = initial.assessments;
+    const allocation = allocate(initial.snapshots, assessments), outputs = new Map<number, { typeId: number; name: string; quantity: number }>();
     for (const assessment of assessments) { const product = assessment.estimate.requirements.product, existing = outputs.get(product.typeId); outputs.set(product.typeId, { ...product, quantity: addQuantity(existing?.quantity ?? 0, product.quantity) }); }
     const excluded = [...new Set(prepared.flatMap(item => item.ownOrderIds))];
     const quotes: QuoteSet = { purchase: new Map(), held: new Map(), output: new Map() }, issues: string[] = [];
@@ -241,8 +253,9 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
     request.check();
     // Every private and public decision is rechecked at this one boundary,
     // including evidence used by the first job before the last quote finished.
-    const completedAt = now(); assessments = prepared.map(item => finalize(item, completedAt));
-    const finalAllocation = allocate(prepared, assessments), jointPrepared = structuredClone(prepared);
+    const completedAt = now(), final = reconcile(completedAt);
+    assessments = final.assessments;
+    const finalAllocation = allocate(final.snapshots, assessments), jointPrepared = structuredClone(final.snapshots);
     for (let i = 0; i < jointPrepared.length; i++) {
       // Each job must use the reconciled blueprint evidence and its share of
       // copy capacity, just as it uses only its allocated material stock.
@@ -251,6 +264,9 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
       else if (copy.allocated !== null) jointPrepared[i].plan.blueprint = { kind: 'copy', remainingRuns: copy.allocated, accessConfirmed: true };
       jointPrepared[i].materials = finalAllocation.allocatedMaterials[i].map(row => ({ typeId: row.typeId, ownedQuantity: row.ownedAllocatedQuantity, purchaseAll: null, purchaseMissing: null, sellOwned: null }));
       jointPrepared[i].output = null;
+      // Partial depth is not a price allocation, but its cache expiry still
+      // determines when this job can reassess the affected market.
+      jointPrepared[i].jointMarketSources = [];
     }
     const shoppingList = [...finalAllocation.requirements.values()].map(row => {
       const purchase = row.missingQuantity === null ? null : depthAt(quotes.purchase.get(row.typeId), row.missingQuantity, input, assessments, completedAt, clock.latestObservedAt);
@@ -258,7 +274,14 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
       const amounts = finalAllocation.allocatedMaterials.map(rows => rows.find(item => item.typeId === row.typeId));
       const purchases = splitDepth(purchase, amounts.map(item => item?.missingQuantity ?? 0), 'buy_materials');
       const opportunity = splitDepth(held, amounts.map(item => item?.ownedAllocatedQuantity ?? 0), 'sell_output');
-      for (let i = 0; i < jointPrepared.length; i++) { const material = jointPrepared[i].materials.find(item => item.typeId === row.typeId); if (material) { material.purchaseMissing = purchases[i]; material.sellOwned = opportunity[i]; } }
+      for (let i = 0; i < jointPrepared.length; i++) {
+        const material = jointPrepared[i].materials.find(item => item.typeId === row.typeId);
+        if (!material) continue;
+        material.purchaseMissing = purchases[i];
+        material.sellOwned = opportunity[i];
+        if (purchase && amounts[i]?.missingQuantity) jointPrepared[i].jointMarketSources!.push(purchase.sources);
+        if (held && amounts[i]?.ownedAllocatedQuantity) jointPrepared[i].jointMarketSources!.push(held.sources);
+      }
       const ready = row.missingQuantity === 0 || row.missingQuantity !== null && usable(purchase, row.typeId, row.missingQuantity, 'buy_materials') && purchases.every((item, i) => (amounts[i]?.missingQuantity ?? 0) === 0 || item !== null);
       return { ...row, purchaseISK: row.missingQuantity === 0 ? '0.00' : ready ? purchase!.grossISK : null, coverage: (ready ? 'complete' : purchase?.coverage === 'partial' ? 'partial' : 'unknown') as Coverage };
     });
@@ -266,7 +289,10 @@ export function createManufacturingPlanning(deps: ManufacturingAssessmentDepende
       const output = depthAt(quotes.output.get(row.typeId), row.quantity, input, assessments, completedAt, clock.latestObservedAt);
       const quantities = assessments.map(item => item.estimate.requirements.product.typeId === row.typeId ? item.estimate.requirements.product.quantity : 0);
       const split = splitDepth(output, quantities, 'sell_output');
-      for (let i = 0; i < jointPrepared.length; i++) if (quantities[i]) jointPrepared[i].output = split[i];
+      for (let i = 0; i < jointPrepared.length; i++) if (quantities[i]) {
+        jointPrepared[i].output = split[i];
+        if (output) jointPrepared[i].jointMarketSources!.push(output.sources);
+      }
       const ready = usable(output, row.typeId, row.quantity, 'sell_output') && split.every((item, i) => quantities[i] === 0 || item !== null);
       return { ...row, grossRevenueISK: ready ? output!.grossISK : null, coverage: (ready ? 'complete' : output?.coverage === 'partial' ? 'partial' : 'unknown') as Coverage };
     });

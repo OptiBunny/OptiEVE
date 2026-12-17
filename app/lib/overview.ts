@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData, readCorporationData } from './eve';
-import { overviewDate, OverviewDataError, prepareOverviewSummary, type OverviewSummary } from './overview-summary';
-import type { Overview, OverviewArgs, OverviewSection, OverviewSectionId, OverviewView } from './overview-types';
+import { analyticsCacheExpiry, overviewDate, OverviewDataError, prepareOverviewSummary, type OverviewSummary } from './overview-summary';
+import type { Overview, OverviewArgs, OverviewRefresh, OverviewSection, OverviewSectionId, OverviewView } from './overview-types';
 
 type SectionSpec = { id: OverviewSectionId; title: string; dataset: string; scope: string; parameters?: Record<string, unknown> };
 const personal: SectionSpec[] = [
@@ -22,10 +22,11 @@ const corporation: SectionSpec[] = [
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const positiveId = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 type ReadArgs = { characterId: number; dataset: string; parameters?: Record<string, unknown> };
+type Connection = { characterId: number; corporationId: number; scopes: string[] };
 type Dependencies = {
-  connections: (user: string) => Promise<{ characterId: number; scopes: string[] }[]>;
-  character: (user: string, args: ReadArgs, signal?: AbortSignal) => Promise<unknown>;
-  corporation: (user: string, args: ReadArgs, signal?: AbortSignal) => Promise<unknown>;
+  connections: (user: string) => Promise<Connection[]>;
+  character: (user: string, args: ReadArgs, signal?: AbortSignal, options?: { includeCacheTiming: boolean }) => Promise<unknown>;
+  corporation: (user: string, args: ReadArgs, signal?: AbortSignal, options?: { includeCacheTiming: boolean }) => Promise<unknown>;
   now?: () => number;
 };
 export type OverviewOptions = { signal?: AbortSignal };
@@ -44,11 +45,28 @@ async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promis
   } finally { signal.removeEventListener('abort', cancel); }
 }
 
-function args(value: unknown): OverviewArgs {
-  if (!record(value) || Object.keys(value).some(key => !['characterId', 'view'].includes(key)) || !Object.hasOwn(value, 'characterId') || !positiveId(value.characterId) || !Object.hasOwn(value, 'view') || typeof value.view !== 'string' || !['personal', 'corporation'].includes(value.view)) {
+function args(value: unknown): OverviewArgs | OverviewRefresh {
+  if (!record(value) || !Object.hasOwn(value, 'characterId') || !positiveId(value.characterId) || !Object.hasOwn(value, 'view') || typeof value.view !== 'string' || !['personal', 'corporation'].includes(value.view)) {
     throw new EveError('Choose one connected character and a personal or corporation overview.');
   }
-  return { characterId: value.characterId, view: value.view as OverviewView };
+  const selection = { characterId: value.characterId, view: value.view as OverviewView };
+  if (Object.keys(value).length === 2) return selection;
+  const specs = selection.view === 'personal' ? personal : corporation;
+  if (Object.keys(value).length !== 4 || !Object.hasOwn(value, 'binding') || !Object.hasOwn(value, 'due') ||
+      typeof value.binding !== 'string' || !/^[a-f0-9]{64}$/.test(value.binding) ||
+      !Array.isArray(value.due) || !value.due.length || value.due.length > specs.length ||
+      new Set(value.due).size !== value.due.length || !value.due.every(id => specs.some(spec => spec.id === id)))
+    throw new EveError('Choose valid sections of the loaded overview.');
+  return { ...selection, binding: value.binding, due: [...value.due] };
+}
+
+// An opaque equality check for combining responses in this browser. Each
+// request still independently authenticates the user and checks saved grants.
+async function viewBinding(user: string, selected: OverviewArgs, connection?: Connection) {
+  if (!connection || !positiveId(connection.corporationId) || !globalThis.crypto?.subtle) return null;
+  const identity = ['overview:v1', user, selected.characterId, selected.view, connection.corporationId, [...connection.scopes].sort()];
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(identity)));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 function blank(spec: SectionSpec, status: OverviewSection['status'], message: string): OverviewSection {
   return { id: spec.id, title: spec.title, scope: spec.scope, status, message, metrics: [], coverage: 'unavailable', retrievedAt: null, cacheExpires: null, cacheControl: null, lastModified: null };
@@ -62,7 +80,8 @@ function headerDate(value: unknown): string | null {
   const stamp = date.toISOString();
   return stamp.length === 24 ? stamp : null;
 }
-function cacheControl(value: unknown): string | null {
+function cacheDirectives(value: unknown) {
+  if (value == null) return [];
   if (typeof value !== 'string' || value.length > 512) return null;
   // A quoted extension argument can contain commas and escaped quotes.
   const directives: string[] = [];
@@ -79,9 +98,25 @@ function cacheControl(value: unknown): string | null {
   }
   if (quoted) return null;
   directives.push(value.slice(start));
+  return directives.map(item => item.trim().toLowerCase());
+}
+function cacheControl(directives: string[] | null): string | null {
+  if (!directives) return null;
   // Only complete allowlisted directives reach the browser, never extension text.
-  const safe = directives.map(item => item.trim().toLowerCase()).filter(item => /^(?:public|private|no-cache|no-store|must-revalidate|immutable|(?:s-maxage|max-age|stale-while-revalidate|stale-if-error)=\d{1,10})$/.test(item));
+  const safe = directives.filter(item => /^(?:public|private|no-cache|no-store|must-revalidate|immutable|(?:s-maxage|max-age|stale-while-revalidate|stale-if-error)=\d{1,10})$/.test(item));
   return safe.length ? safe.join(', ') : null;
+}
+function refreshTime(result: Record<string, unknown>, directives: string[] | null, expires: string | null, received: number) {
+  if (!directives || directives.some(item => /^(?:no-cache|no-store)\b/.test(item))) return null;
+  const seconds = (value: unknown) => typeof value === 'string' && /^\d{1,10}$/.test(value) && Number(value) <= 604800 ? Number(value) : null;
+  const age = result.cacheAge == null ? 0 : seconds(result.cacheAge);
+  const max = directives.filter(item => /^max-age\b/.test(item));
+  const maxAge = max.length === 1 ? seconds(/^max-age=(\d+)$/.exec(max[0])?.[1]) : null;
+  const date = headerDate(result.responseDate);
+  if (age === null || (max.length && maxAge === null) || (result.responseDate != null && !date)) return null;
+  const deadline = analyticsCacheExpiry(expires ? Date.parse(expires) : null, date ? Date.parse(date) : null,
+    received, age, maxAge, result.cacheTiming);
+  return deadline && Date.parse(deadline) > received ? deadline : null;
 }
 function coverage(value: unknown, spec: SectionSpec, view: OverviewView): { value: OverviewSection['coverage']; message: string } {
   const expected = spec.id === 'projects' || spec.id === 'freelance' && view === 'corporation' ? 'cursor' : spec.id === 'contracts' || spec.id === 'extractions' || spec.id === 'industry' && view === 'corporation' ? 'page' : 'none';
@@ -107,11 +142,16 @@ export function createOverviewReader(dependencies: Dependencies) {
     const expired = () => signal.aborted || now() >= deadline;
     const timeoutMessage = 'The overview request was cancelled or reached its time limit. Refresh to try again.';
     signal.throwIfAborted();
-    const connection = (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId);
+    const connected = async () => (await abortable(() => dependencies.connections(user), signal)).find(row => row.characterId === selected.characterId);
+    const connection = await connected();
     signal.throwIfAborted();
     if (expired()) throw new EveError(timeoutMessage, 504);
     if (!connection) throw new EveError('Choose a character connected to this private connector.', 404);
-    const specs = selected.view === 'personal' ? personal : corporation;
+    const changed = () => new EveError('Overview access changed. Reload the selected overview.', 409);
+    const binding = await viewBinding(user, selected, connection);
+    const refresh = 'due' in selected ? selected : null;
+    const specs = (selected.view === 'personal' ? personal : corporation).filter(spec => !refresh || refresh.due.includes(spec.id));
+    if (refresh && (binding !== refresh.binding || specs.some(spec => !connection.scopes.includes(spec.scope)))) throw changed();
     const sections: Array<OverviewSection | ((asOf: number) => OverviewSection)> = [];
     let blocked = '', corporationId: number | undefined, corporationChanged = false;
     // Sequential requests avoid refresh-lock contention, honor rate-limit stops,
@@ -128,14 +168,15 @@ export function createOverviewReader(dependencies: Dependencies) {
       const previousCorporationId = corporationId;
       try {
         const reader = selected.view === 'personal' ? dependencies.character : dependencies.corporation;
-        const result = await abortable(() => reader(user, { characterId: selected.characterId, dataset: spec.dataset, ...(spec.parameters ? { parameters: spec.parameters } : {}) }, signal), signal);
+        const result = await abortable(() => reader(user, { characterId: selected.characterId, dataset: spec.dataset, ...(spec.parameters ? { parameters: spec.parameters } : {}) }, signal, { includeCacheTiming: true }), signal);
         if (expired()) throw new EveError(timeoutMessage, 504);
         if (!record(result) || result.characterId !== selected.characterId || result.dataset !== spec.dataset) throw new OverviewDataError();
         const retrievedAt = overviewDate(result.retrievedAt);
         if (!retrievedAt || retrievedAt.length !== 24) throw new OverviewDataError();
         if (selected.view === 'corporation') {
           if (!positiveId(result.corporationId)) throw new OverviewDataError();
-          if (corporationId !== undefined && corporationId !== result.corporationId) {
+          if ((binding && result.corporationId !== connection.corporationId) ||
+              (corporationId !== undefined && corporationId !== result.corporationId)) {
             corporationChanged = true;
             blocked = 'The character’s corporation changed during this overview. Refresh to load one consistent corporation.';
             sections.push(blank(spec, 'unavailable', blocked));
@@ -145,7 +186,9 @@ export function createOverviewReader(dependencies: Dependencies) {
         }
         const prepared = prepareOverviewSummary(spec.id, result.data, selected.view === 'personal', Date.parse(retrievedAt));
         const completeness = coverage(result.pagination, spec, selected.view);
-        const metadata = { retrievedAt, cacheExpires: headerDate(result.cacheExpires), cacheControl: cacheControl(result.cacheControl), lastModified: headerDate(result.lastModified) };
+        const directives = cacheDirectives(result.cacheControl), cacheExpires = headerDate(result.cacheExpires);
+        const metadata = { retrievedAt, cacheExpires, cacheControl: cacheControl(directives), lastModified: headerDate(result.lastModified),
+          ...(binding ? { refreshAt: refreshTime(result, directives, cacheExpires, Date.parse(retrievedAt)) } : {}) };
         if (expired()) throw new EveError(timeoutMessage, 504);
         const section = (summary: OverviewSummary): OverviewSection => {
           const coverage = summary.partial ? 'partial' : completeness.value;
@@ -159,6 +202,7 @@ export function createOverviewReader(dependencies: Dependencies) {
           blocked = timeoutMessage;
           sections.push(blank(spec, 'unavailable', blocked));
         } else if (error instanceof EveError && (error.status === 401 || error.status === 404 || error.status === 409)) {
+          if (refresh) throw changed();
           blocked = 'The character connection changed or its authorization expired. Reload connection status and reconnect if needed.';
           sections.push(blank(spec, 'unavailable', blocked));
         } else if (error instanceof EveError && error.status === 429) {
@@ -173,18 +217,32 @@ export function createOverviewReader(dependencies: Dependencies) {
     }
     // Never label a mixed-corporation set as a single organization overview.
     if (corporationChanged) {
+      if (refresh) throw changed();
       corporationId = undefined;
       for (let index = 0; index < sections.length; index++) sections[index] = blank(specs[index], 'unavailable', blocked);
     }
+    // Bind only after rechecking the same owner, membership and permissions.
+    // Retain a partial manual result on timeout without enabling later merges.
+    let verified = false;
+    if (binding && !corporationChanged && !expired()) {
+      if (await viewBinding(user, selected, await connected()) !== binding) throw changed();
+      verified = !expired();
+    }
+    if (refresh && !verified) throw new EveError(timeoutMessage, 504);
+    if (refresh && selected.view === 'corporation') corporationId ??= connection.corporationId;
     // Accepted sections share the last observable server time. Hosted Workers
     // do not advance their clock while JavaScript prepares a section.
-    const asOf = now();
+    const asOf = now(), generatedAt = new Date(asOf).toISOString();
     return {
-      ...selected,
+      characterId: selected.characterId, view: selected.view,
+      ...(verified && binding ? { binding } : {}),
       ...(corporationId === undefined ? {} : { corporationId }),
-      generatedAt: new Date(asOf).toISOString(),
-      coverage: (selected.view === 'personal' ? 'One selected connected character. Each section reports its own freshness and coverage; other characters and accounts are not included.' : 'The selected character’s current corporation, checked at each read. Corporation data is separate from personal holdings; each section reports its own coverage.') + ' Schedules use the latest server time observed during this read.',
-      sections: sections.map(section => typeof section === 'function' ? section(asOf) : section),
+      generatedAt,
+      coverage: (selected.view === 'personal' ? 'One selected connected character. Each section reports its own freshness and coverage; other characters and accounts are not included.' : 'The selected character’s current corporation, checked at each read. Corporation data is separate from personal holdings; each section reports its own coverage.') + ' Schedules use the server time observed when each section was assessed.',
+      sections: sections.map(section => ({
+        ...(typeof section === 'function' ? section(asOf) : section),
+        ...(verified ? { assessedAt: generatedAt } : {}),
+      })),
     };
   };
 }

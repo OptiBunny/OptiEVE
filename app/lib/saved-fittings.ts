@@ -1,6 +1,6 @@
 import { EveError, listConnections, readCharacterData } from './eve';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
-import { analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, displayTextPrefix, overviewDate } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { FittingFlag, FittingFlagGroup, SavedFitting, SavedFittings, SavedFittingsArgs, SavedFittingType } from './saved-fittings-types';
 
@@ -64,14 +64,7 @@ function blank(selected: SavedFittingsArgs, at: number, status: SavedFittings['s
     summary: null, types: [], hullCounts: [], itemPresence: [], flagCounts: [], fittings: [], limitations: [...limitations] };
 }
 function textPrefix(value: string, maximum: number): { text: string; truncated: boolean } | null {
-  if (value.length > 16384 || /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(value)) return null;
-  let text = '', length = 0;
-  // Check the whole original, including text beyond the displayed prefix.
-  for (const character of value) {
-    if (character.length === 1 && /[\ud800-\udfff]/.test(character)) return null;
-    if (length++ < maximum) text += character;
-  }
-  return { text, truncated: length > maximum };
+  return value.length <= 16384 ? displayTextPrefix(value, maximum) : null;
 }
 function nameOf(value: string): Pick<SavedFitting, 'name' | 'nameState' | 'nameTruncated'> {
   const accepted = textPrefix(value, 256);

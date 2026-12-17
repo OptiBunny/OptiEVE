@@ -8,7 +8,7 @@ const characterScopes=characterReadScopes;
 const corporationScopes=["esi-markets.read_corporation_orders.v1","esi-assets.read_corporation_assets.v1","esi-wallet.read_corporation_wallets.v1"];
 export const scopes={character:characterScopes,corporation:corporationScopes};
 type Runtime={DB?:D1Database;EVE_TOKEN_KEY?:string;EVE_SITE_ORIGIN?:string};
-type Connection={user_id:string;character_id:number;name:string;corporation_id:number;scopes:string;encrypted:string;expires:number;refresh_lock:string|null;refresh_until:number|null};
+type Connection={user_id:string;character_id:number;name:string;corporation_id:number;scopes:string;encrypted:string;expires:number;history_epoch:string;refresh_lock:string|null;refresh_until:number|null};
 type StoredToken={accessToken:string;refreshToken:string;clientId:string;owner?:string;authorizedScopes?:string[]};
 type OAuthFlow={verifier:string;clientId:string;requested:string[];reconnectCharacterId?:number;savedScopes?:string};
 type Claims={sub:string;name?:string;owner?:string;exp:number;nbf?:number;iss:string;aud:string|string[];scp?:string|string[]};
@@ -35,6 +35,7 @@ function validateFreelanceJobs(data:unknown){
 export const connectionFailureReasons=['state_storage','state_decryption','token_request','token_response','signing_keys','verification','character_mismatch','permissions','profile_request','profile_response','token_storage','connection_storage'] as const;
 type ConnectionFailureReason=typeof connectionFailureReasons[number];
 export class EveError extends Error{constructor(message:string,public status=400,public reason?:ConnectionFailureReason,public upstreamStatus?:number){super(message);}}
+class RefreshInProgress extends EveError { readonly retryReason = 'refresh_in_progress'; }
 async function connectionStage<T>(reason:ConnectionFailureReason,work:()=>Promise<T>):Promise<T>{try{return await work();}catch(error){if(error instanceof EveError)throw new EveError(error.message,error.status,reason,error.upstreamStatus);throw new EveError("The connection step could not be completed. Please try again.",500,reason);}}
 function runtime(){return env as unknown as Runtime;}
 function db(){const value=runtime().DB;if(!value)throw new EveError("Connection storage is unavailable. Please try again later.",503);return value;}
@@ -260,7 +261,23 @@ export async function finishConnect(user:string,code:string,state:string){
 async function activeToken(user:string,id:number,requiredScope?:string,signal?:AbortSignal){
  const checkScope=(row:Connection)=>{if(requiredScope&&!JSON.parse(row.scopes).includes(requiredScope))throw new EveError("To add this read permission, choose an access option in Connections and authorize again. Reconnect keeps existing permissions.",403);};
  let row=await db().prepare("SELECT * FROM eve_connections WHERE user_id=? AND character_id=?").bind(user,id).first<Connection>();if(!row)throw new EveError("Connect this character on the setup page first.",404);checkScope(row);let stored=await decrypt<StoredToken>(row.encrypted,`token:${user}:${id}`);if(row.expires>Date.now()+90000)return {row,stored};
- const lock=random(),acquired=await db().prepare("UPDATE eve_connections SET refresh_lock=?,refresh_until=? WHERE user_id=? AND character_id=? AND (refresh_until IS NULL OR refresh_until<?)").bind(lock,Date.now()+120000,user,id,Date.now()).run();if(!acquired.meta.changes)throw new EveError("This character's authorization is refreshing. Retry in a few seconds.",409);
+ const lock=random(),acquired=await db().prepare("UPDATE eve_connections SET refresh_lock=?,refresh_until=? WHERE user_id=? AND character_id=? AND (refresh_until IS NULL OR refresh_until<?)").bind(lock,Date.now()+120000,user,id,Date.now()).run();
+ if(!acquired.meta.changes){
+  // A missed claim can also mean the connection was removed or replaced.
+  // Read only a flag, and only on contention. Never retry a request here.
+  let busy=false;
+  try {
+   const current=await db().prepare(`SELECT 1 AS busy FROM eve_connections
+    WHERE user_id=? AND character_id=? AND history_epoch=? AND corporation_id=? AND scopes=? AND expires=?
+    AND refresh_lock IS NOT NULL AND refresh_lock<>'' AND refresh_until>?`)
+    .bind(user,id,row.history_epoch,row.corporation_id,row.scopes,row.expires,Date.now()).first<{busy:number}>();
+   busy=current?.busy===1;
+  } catch {
+   // Without a confirmed current lock, require a connection check.
+  }
+  if(busy)throw new RefreshInProgress("This character's authorization is refreshing. Retry in a few seconds.",409);
+  throw new EveError("The character connection changed or could not be confirmed. Review its current access.",409);
+ }
  try{
   row=await db().prepare("SELECT * FROM eve_connections WHERE user_id=? AND character_id=? AND refresh_lock=?").bind(user,id,lock).first<Connection>();if(!row)throw new EveError("The character connection changed. Retry the request.",409);checkScope(row);stored=await decrypt<StoredToken>(row.encrypted,`token:${user}:${id}`);if(row.expires>Date.now()+90000)return {row,stored};
   const token=await oauthResponse(await fetchTimed(TOKEN,{signal,method:"POST",headers:{...headers(),"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"refresh_token",refresh_token:stored.refreshToken,client_id:stored.clientId})}));if(!usableTokenResponse(token,false))throw new EveError("EVE did not return a refreshed authorization.",502);const claims=await verifyJwt(token.access_token,stored.clientId,signal);if(characterIdFrom(claims)!==id||(stored.owner&&claims.owner!==stored.owner))throw new EveError("The character ownership changed. Reconnect the character.",401);

@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData } from './eve';
-import { analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheFreshness, displayTextPrefix, overviewDate } from './overview-summary';
 import { walletActivityExpiry } from './wallet-analytics';
 import type { CalendarAnalytics, CalendarEvent, CalendarEventResponse, CalendarSchedule } from './calendar-analytics-types';
 
@@ -53,13 +53,8 @@ function title(row: Record<string, unknown>): Pick<CalendarEvent, 'title' | 'tit
   if (!Object.hasOwn(row, 'title')) return { title: null, titleState: 'missing', titleTruncated: false };
   if (typeof row.title !== 'string') return invalid();
   const redacted = { title: null, titleState: 'redacted' as const, titleTruncated: false };
-  if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(row.title)) return redacted;
-  let text = '', characters = 0;
-  for (const character of row.title) {
-    if (character.length === 1 && /[\ud800-\udfff]/.test(character)) return redacted;
-    if (characters++ < 256) text += character;
-  }
-  return { title: text, titleState: 'reported', titleTruncated: characters > 256 };
+  const prefix = displayTextPrefix(row.title, 256);
+  return prefix ? { title: prefix.text, titleState: 'reported', titleTruncated: prefix.truncated } : redacted;
 }
 function eventsOf(data: unknown): CalendarEvent[] {
   if (!Array.isArray(data) || data.length > 50) return invalid();

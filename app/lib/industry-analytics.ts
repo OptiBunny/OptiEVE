@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData, readCorporationData } from './eve';
-import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, isOverviewText, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { IndustryAnalytics, IndustryJob, IndustryJobStatus, IndustrySchedule } from './industry-analytics-types';
 
@@ -90,7 +90,7 @@ async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promis
 }
 function typeName(typeId: number): { name: string; known: boolean } {
   const item = findPublishedManufacturingItem(typeId), name = item?.name;
-  return typeof name === 'string' && name.trim() === name && name.length > 0 && name.length <= 512 && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name)
+  return typeof name === 'string' && name.trim() === name && name.length > 0 && name.length <= 512 && isOverviewText(name)
     ? { name, known: true } : { name: `Type ${typeId}`, known: false };
 }
 function blank(selection: Selection, now: number, status: IndustryAnalytics['status'], message: string): IndustryAnalytics {
@@ -147,6 +147,15 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
   const seen = new Set<number>(), activityCounts = new Map<number, { activityId: number; label: string; count: number }>();
   const statusCounts = statuses.map(status => ({ status, count: 0 }));
   let unknownBlueprintNames = 0, unknownProductNames = 0;
+  const labels = new Map<number, ReturnType<typeof typeName>>();
+  function labelFor(typeId: number) {
+    let label = labels.get(typeId);
+    if (!label) {
+      label = typeName(typeId);
+      labels.set(typeId, label);
+    }
+    return label;
+  }
   const jobs: IndustryJob[] = response.data.map(row => {
     if (!record(row) || !integer(row.job_id, 1) || seen.has(row.job_id) || !integer(row.activity_id, 1) || !integer(row.blueprint_type_id, 1) ||
         !integer(row.runs) || !integer(row.duration) || typeof row.status !== 'string' || !statuses.includes(row.status as IndustryJobStatus) ||
@@ -154,7 +163,7 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
     seen.add(row.job_id);
     const startAt = timestamp(row.start_date), endAt = timestamp(row.end_date);
     if (!startAt || !endAt || Date.parse(endAt) < Date.parse(startAt)) return invalid();
-    const blueprint = typeName(row.blueprint_type_id), product = row.product_type_id == null ? null : typeName(row.product_type_id as number);
+    const blueprint = labelFor(row.blueprint_type_id), product = row.product_type_id == null ? null : labelFor(row.product_type_id as number);
     if (!blueprint.known) unknownBlueprintNames++;
     if (product && !product.known) unknownProductNames++;
     const activity = activityCounts.get(row.activity_id) ?? { activityId: row.activity_id, label: activityLabel(row.activity_id), count: 0 };
@@ -164,12 +173,11 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
       blueprintTypeId: row.blueprint_type_id, blueprintName: blueprint.name, productTypeId: row.product_type_id as number | null | undefined ?? null, productName: product?.name ?? null,
       runs: row.runs, durationSeconds: row.duration, startAt, endAt, pauseAt: optionalDate(row.pause_date), completedAt: optionalDate(row.completed_date) };
   }).sort((left, right) => left.endAt.localeCompare(right.endAt) || left.jobId - right.jobId);
-  const active = jobs.filter(row => row.status === 'active');
   const sortedActivities = [...activityCounts.values()].sort((left, right) => right.count - left.count || left.activityId - right.activityId);
   const completed = now();
-  const summary = { jobs: jobs.length, active: active.length, ready: statusCounts.find(row => row.status === 'ready')!.count, paused: statusCounts.find(row => row.status === 'paused')!.count,
-    activePastEnd: active.filter(row => Date.parse(row.endAt) <= completed).length,
-    activeDueWithin24h: active.filter(row => Date.parse(row.endAt) > completed && Date.parse(row.endAt) <= completed + 86400000).length,
+  const deadlines = schedule(jobs, completed);
+  const summary = { jobs: jobs.length, active: statusCounts.find(row => row.status === 'active')!.count, ready: statusCounts.find(row => row.status === 'ready')!.count, paused: statusCounts.find(row => row.status === 'paused')!.count,
+    activePastEnd: deadlines.activePastEndJobs, activeDueWithin24h: deadlines.activeNext24hJobs,
     unknownBlueprintNames, unknownProductNames };
   const cacheExpires = expiry(response, Date.parse(retrievedAt));
   const freshness: IndustryAnalytics['freshness'] = { state: analyticsCacheFreshness(retrievedAt, cacheExpires, completed), retrievedAt, cacheExpires,
@@ -179,7 +187,7 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
     (selection.includeCompleted ? 'Completed jobs were requested within EVE’s available past-90-day window. ' : 'Completed jobs were not requested. ') +
     `Counts describe returned records; source freshness is ${freshness.state} as of ${new Date(completed).toISOString()}. No history is saved.`;
   return { ...blank(selection, completed, complete ? 'ready' : 'partial', message), corporationId: selection.entity === 'corporation' ? response.corporationId as number : null,
-    coverage: selectedCoverage, freshness, summary, schedule: schedule(jobs, completed), statusCounts, activityCounts: sortedActivities, jobs };
+    coverage: selectedCoverage, freshness, summary, schedule: deadlines, statusCounts, activityCounts: sortedActivities, jobs };
 }
 
 /** One owned response; no follow-up page, public lookup, persistence or game mutation. */

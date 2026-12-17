@@ -1,4 +1,4 @@
-import type { Overview, OverviewArgs, OverviewMetric, OverviewSection } from './overview-types';
+import type { Overview, OverviewArgs, OverviewMetric, OverviewRefresh, OverviewSection, OverviewSectionId } from './overview-types';
 import { ConnectionResponseError, readWorkspacePayload } from './connection-client';
 
 const sectionIds = ['wallet', 'training', 'orders', 'industry', 'contracts', 'projects', 'extractions', 'freelance'];
@@ -25,27 +25,65 @@ function section(value: unknown): value is OverviewSection {
     typeof value.status === 'string' && ['ready', 'partial', 'needs_permission', 'unavailable', 'error'].includes(value.status) &&
     typeof value.coverage === 'string' && ['complete', 'partial', 'unknown', 'unavailable'].includes(value.coverage) &&
     Array.isArray(value.metrics) && value.metrics.length <= 12 && value.metrics.every(metric) &&
+    (value.assessedAt === undefined || date(value.assessedAt)) &&
+    (value.refreshAt === undefined || value.refreshAt === null || (date(value.refreshAt) &&
+      date(value.retrievedAt) && Date.parse(value.refreshAt) > Date.parse(value.retrievedAt) &&
+      (value.cacheExpires === null || date(value.cacheExpires) && Date.parse(value.refreshAt) <= Date.parse(value.cacheExpires)))) &&
     nullableDate(value.retrievedAt) && nullableDate(value.cacheExpires) && nullableDate(value.lastModified) &&
     (value.cacheControl === null || text(value.cacheControl));
 }
-export function overviewResponse(value: unknown, args: OverviewArgs): Overview {
+function validate(value: unknown, args: OverviewArgs, due?: OverviewSectionId[]): Overview {
   if (!record(value) || value.view !== args.view || value.characterId !== args.characterId ||
+      (value.binding !== undefined && (typeof value.binding !== 'string' || !/^[a-f0-9]{64}$/.test(value.binding))) ||
       (value.corporationId !== undefined && !identifier(value.corporationId)) || !date(value.generatedAt) || !text(value.coverage) ||
-      !Array.isArray(value.sections) || value.sections.length !== 6 || !value.sections.every(section) ||
+      !Array.isArray(value.sections) || value.sections.length !== (due?.length ?? 6) || !value.sections.every(section) ||
       new Set(value.sections.map(item => item.id)).size !== value.sections.length ||
+      (due && value.sections.some(item => !due.includes(item.id))) ||
       value.sections.some(item => !(args.view === 'personal' ? ['wallet', 'training', 'orders', 'industry', 'contracts', 'freelance'] : ['wallet', 'industry', 'contracts', 'projects', 'extractions', 'freelance']).includes(item.id))) {
     throw new ConnectionResponseError('The overview returned an incomplete response. Please try again.');
   }
   return value as Overview;
 }
 
-export async function overviewRequest(args: OverviewArgs, signal: AbortSignal): Promise<Overview> {
-  const value = await readWorkspacePayload('overview', args, signal);
-  return overviewResponse(value, args);
+export function overviewResponse(value: unknown, args: OverviewArgs): Overview {
+  return validate(value, args);
 }
 
+export async function overviewRequest(args: OverviewArgs, signal: AbortSignal, previous?: Overview): Promise<Overview> {
+  const selection = { characterId: args.characterId, view: args.view };
+  if (!previous) return overviewResponse(await readWorkspacePayload('overview', selection, signal), selection);
+
+  const accepted = overviewResponse(previous, selection);
+  const mismatch = () => new ConnectionResponseError('The loaded overview changed. Reload the selected overview.');
+  if (!accepted.binding) throw mismatch();
+  const now = Date.now();
+  const due = accepted.sections.filter(row => {
+    const deadline = row.refreshAt === undefined ? row.cacheExpires : row.refreshAt;
+    return (row.status === 'ready' || row.status === 'partial') && deadline && Date.parse(deadline) <= now;
+  }).map(row => row.id);
+  if (!due.length) return accepted;
+
+  // Only selection, section IDs and the opaque binding cross the wire.
+  const request: OverviewRefresh = { ...selection, binding: accepted.binding, due };
+  const update = validate(await readWorkspacePayload('overview', request, signal), selection, due);
+  if (update.binding !== accepted.binding || update.corporationId !== accepted.corporationId ||
+      Date.parse(update.generatedAt) < Date.parse(accepted.generatedAt)) throw mismatch();
+  const sections = accepted.sections.map(old => {
+    const next = update.sections.find(row => row.id === old.id);
+    if (!next) return old;
+    if (next.scope !== old.scope || (next.assessedAt !== undefined && next.assessedAt !== update.generatedAt) ||
+        (next.status !== 'ready' && next.status !== 'partial' && (next.cacheExpires !== null || next.metrics.length))) throw mismatch();
+    return next;
+  });
+  return { ...update, sections };
+}
+
+const countFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+const currencyFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const utcFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' });
+
 export function formatMetric(metric: OverviewMetric): string {
-  if (metric.unit === 'datetime') return new Date(String(metric.value)).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }) + ' UTC';
-  if (typeof metric.value === 'number') return new Intl.NumberFormat(undefined, { maximumFractionDigits: metric.unit === 'ISK' ? 2 : 0 }).format(metric.value);
+  if (metric.unit === 'datetime') return utcFormat.format(new Date(String(metric.value))) + ' UTC';
+  if (typeof metric.value === 'number') return (metric.unit === 'ISK' ? currencyFormat : countFormat).format(metric.value);
   return metric.value;
 }

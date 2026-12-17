@@ -22,6 +22,7 @@ export function createService({ database, tokenKey, capability, browser, navigat
   } catch (error) { database.close(); throw error; }
   Object.assign(env, { DB: database, EVE_TOKEN_KEY: tokenKey, EVE_SITE_ORIGIN: serviceOrigin });
   const identity = { 'oai-authenticated-user-id': localUser };
+  const lifetime = new AbortController();
   let pending;
   let active;
   const revoke = url => callback(new Request(serviceOrigin + '/eve/callback?error=access_denied&state=' +
@@ -60,6 +61,7 @@ export function createService({ database, tokenKey, capability, browser, navigat
   }
 
   async function handle(request) {
+    if (lifetime.signal.aborted) return denied();
     const url = new URL(request.url);
     const path = url.pathname;
     const origin = request.headers.get('origin');
@@ -85,7 +87,7 @@ export function createService({ database, tokenKey, capability, browser, navigat
     if (connect && active) return denied();
     const result = await POST(new Request(serviceOrigin + path, {
       method: 'POST', headers: { ...identity, origin: serviceOrigin, 'content-type': 'application/json' },
-      body: request.body, duplex: 'half', signal: request.signal,
+      body: request.body, duplex: 'half', signal: AbortSignal.any([request.signal, lifetime.signal]),
     }));
     if (connect && result.ok) {
       const data = await result.json();
@@ -108,6 +110,8 @@ export function createService({ database, tokenKey, capability, browser, navigat
     handle,
     busy: () => Boolean(active),
     close() {
+      if (lifetime.signal.aborted) return;
+      lifetime.abort();
       active?.cancel?.();
       pending = active = undefined;
       try { database.clearPendingSignIns(localUser); }

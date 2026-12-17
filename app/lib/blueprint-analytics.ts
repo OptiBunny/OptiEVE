@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData, readCorporationData } from './eve';
-import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, isOverviewText, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { BlueprintAnalytics, BlueprintAnalyticsRow, BlueprintKind } from './blueprint-analytics-types';
 
@@ -84,7 +84,7 @@ async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promis
 }
 function typeName(typeId: number): { name: string; known: boolean } {
   const item = findPublishedManufacturingItem(typeId), name = item?.name;
-  return typeof name === 'string' && name.trim() === name && name.length > 0 && name.length <= 512 && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name)
+  return typeof name === 'string' && name.trim() === name && name.length > 0 && name.length <= 512 && isOverviewText(name)
     ? { name, known: true } : { name: `Type ${typeId}`, known: false };
 }
 function blank(selection: Selection, at: number, status: BlueprintAnalytics['status'], message: string): BlueprintAnalytics {
@@ -115,7 +115,7 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
   if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return invalid();
   const selectedCoverage = coverage(selection, response.pagination, response.data.length);
   const seen = new Set<number>(), material = new Map<number, number>(), time = new Map<number, number>();
-  const types = new Map<number, BlueprintAnalytics['typeCounts'][number]>(), kindCounts = kinds.map(kind => ({ kind, count: 0 }));
+  const types = new Map<number, ReturnType<typeof typeName> & { records: number }>(), kindCounts = kinds.map(kind => ({ kind, count: 0 }));
   let unknownTypeRecords = 0;
   const blueprints: BlueprintAnalyticsRow[] = response.data.map((row, index) => {
     if (!record(row) || !integer(row.item_id, 1) || seen.has(row.item_id) || !integer(row.type_id, 1) || !integer(row.location_id, 1) ||
@@ -124,13 +124,16 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
         !row.location_flag.trim() || row.location_flag.length > 80 || /[\x00-\x1f\x7f]/.test(row.location_flag)) return invalid();
     seen.add(row.item_id);
     const kind: BlueprintKind = row.quantity === -2 ? 'copy' : row.quantity === -1 ? 'original' : 'original_stack';
-    const type = typeName(row.type_id);
+    let type = types.get(row.type_id);
+    if (!type) {
+      type = { ...typeName(row.type_id), records: 0 };
+      types.set(row.type_id, type);
+    }
+    type.records++;
     if (!type.known) unknownTypeRecords++;
     kindCounts.find(value => value.kind === kind)!.count++;
     material.set(row.material_efficiency, (material.get(row.material_efficiency) ?? 0) + 1);
     time.set(row.time_efficiency, (time.get(row.time_efficiency) ?? 0) + 1);
-    const item = types.get(row.type_id) ?? { typeId: row.type_id, name: type.name, records: 0 };
-    item.records++; types.set(row.type_id, item);
     return { row: index + 1, typeId: row.type_id, name: type.name, catalogMapped: type.known, kind,
       units: row.quantity < 0 ? 1 : row.quantity, materialEfficiency: row.material_efficiency, timeEfficiency: row.time_efficiency, copyRuns: kind === 'copy' ? row.runs : null };
   });
@@ -138,7 +141,7 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
   const groupCounts = {
     materialEfficiencyCounts: [...material].sort(([a], [b]) => a - b).map(([level, count]) => ({ level, count })),
     timeEfficiencyCounts: [...time].sort(([a], [b]) => a - b).map(([level, count]) => ({ level, count })),
-    typeCounts: [...types.values()].sort((a, b) => b.records - a.records || a.typeId - b.typeId),
+    typeCounts: Array.from(types, ([typeId, { name, records }]) => ({ typeId, name, records })).sort((a, b) => b.records - a.records || a.typeId - b.typeId),
   };
   const completed = now();
   const cacheExpires = expiry(response, Date.parse(retrievedAt));
@@ -146,7 +149,7 @@ function summarize(selection: Selection, response: unknown, now: () => number): 
     lastModified: headerTime(response.lastModified) === null ? null : new Date(headerTime(response.lastModified)!).toISOString() };
   const complete = selectedCoverage.kind === 'complete_returned_response' && freshness.state === 'fresh' && unknownTypeRecords === 0;
   const message = `Selected blueprint page ${selection.page}${selectedCoverage.pages === null ? '; provider page count unknown' : ` of ${selectedCoverage.pages}`}. Charts count returned records. Source freshness is ${freshness.state}.` +
-    (unknownTypeRecords ? ` ${unknownTypeRecords} records have types absent from the pinned public catalog.` : '');
+    (unknownTypeRecords ? ` The type for ${unknownTypeRecords} ${unknownTypeRecords === 1 ? 'record' : 'records'} could not be mapped using the pinned public catalog.` : '');
   return { ...blank(selection, completed, complete ? 'ready' : 'partial', message), corporationId: selection.entity === 'corporation' ? response.corporationId as number : null,
     coverage: selectedCoverage, freshness, summary, kindCounts, blueprints,
     ...groupCounts };

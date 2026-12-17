@@ -1,5 +1,5 @@
 import { EveError, listConnections, readEve, type ReadArgs } from './eve';
-import { analyticsCacheExpiry, analyticsCacheFreshness, latestOrderIssue, overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, isOverviewText, latestOrderIssue, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { AnalyticsOrder, OrderAnalytics } from './order-analytics-types';
 
@@ -67,7 +67,7 @@ async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promis
 }
 function typeName(typeId: number): { name: string; mapped: boolean } {
   const item = findPublishedManufacturingItem(typeId), name = item?.name;
-  return typeof name === 'string' && name.trim() === name && name.length > 0 && name.length <= 512 && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name) ? { name, mapped: true } : { name: `Type ${typeId}`, mapped: false };
+  return typeof name === 'string' && name.trim() === name && name.length > 0 && name.length <= 512 && isOverviewText(name) ? { name, mapped: true } : { name: `Type ${typeId}`, mapped: false };
 }
 function blank(selected: Selection, now: number, status: OrderAnalytics['status'], message: string): OrderAnalytics {
   return { characterId: selected.characterId, entity: selected.entity, corporationId: null, generatedAt: new Date(now).toISOString(), status, message, scope: scopes[selected.entity],
@@ -93,6 +93,7 @@ function summarize(selected: Selection, response: unknown, now: () => number): O
   const retrievedAt = timestamp(response.retrievedAt); if (!retrievedAt || Date.parse(retrievedAt) > now() + 60000) return invalid();
   const latestIssue = latestOrderIssue(Date.parse(retrievedAt));
   const selectedCoverage = coverage(selected, response), seen = new Set<number>(), orders: AnalyticsOrder[] = [];
+  const labels = new Map<number, ReturnType<typeof typeName>>();
   let excludedCorporationOrders = 0;
   for (const row of response.data) {
     if (!record(row) || !integer(row.order_id, 1) || seen.has(row.order_id) || selected.entity === 'character' && typeof row.is_corporation !== 'boolean') return invalid();
@@ -108,14 +109,19 @@ function summarize(selected: Selection, response: unknown, now: () => number): O
     const issued = Date.parse(issuedAt), ends = issued + row.duration * 86400000;
     if (issued > latestIssue || !Number.isSafeInteger(ends) || Math.abs(ends) > 8640000000000000) return invalid();
     const expiresAt = new Date(ends).toISOString(); if (expiresAt.length !== 24) return invalid();
+    let label = labels.get(row.type_id);
+    if (!label) {
+      label = typeName(row.type_id);
+      labels.set(row.type_id, label);
+    }
     // These owner-order endpoints define is_buy_order as optional. ESI omits false
     // optional booleans: https://developers.eveonline.com/blog/esi-and-optional-booleans
-    orders.push({ orderId: row.order_id, typeId: row.type_id, ...typeName(row.type_id), side: row.is_buy_order === true ? 'buy' : 'sell',
+    orders.push({ orderId: row.order_id, typeId: row.type_id, ...label, side: row.is_buy_order === true ? 'buy' : 'sell',
       unitPrice: String(row.price), remainingQuantity: row.volume_remain, originalQuantity: row.volume_total, minimumVolume: row.min_volume as number | undefined ?? null, issuedAt, durationDays: row.duration, expiresAt });
   }
   orders.sort((a, b) => a.expiresAt.localeCompare(b.expiresAt) || a.orderId - b.orderId);
   const completed = now();
-  const summary = { orders: orders.length, types: new Set(orders.map(row => row.typeId)).size, buy: orders.filter(row => row.side === 'buy').length, sell: orders.filter(row => row.side === 'sell').length,
+  const summary = { orders: orders.length, types: labels.size, buy: orders.filter(row => row.side === 'buy').length, sell: orders.filter(row => row.side === 'sell').length,
     unknownSide: orders.filter(row => row.side === 'unknown').length, excludedCorporationOrders,
     pastReportedExpiry: orders.filter(row => Date.parse(row.expiresAt) <= completed).length, dueWithin24h: orders.filter(row => Date.parse(row.expiresAt) > completed && Date.parse(row.expiresAt) <= completed + 86400000).length,
     unmappedTypes: orders.filter(row => !row.mapped).length };

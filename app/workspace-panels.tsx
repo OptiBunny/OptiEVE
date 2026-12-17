@@ -12,6 +12,7 @@ function WorkspaceLoading({ error, retry }: { error?: Error | null; retry?: () =
 
 export const CorporationPanel = dynamic(() => import('./corporation-panel'), { loading: WorkspaceLoading });
 export const CharacterPanel = dynamic(() => import('./character-panel'), { loading: WorkspaceLoading });
+export const SupplyPanel = dynamic(() => import('./supply-panel'), { loading: WorkspaceLoading });
 export const ManufacturingPanel = dynamic(() => import('./manufacturing-panel'), { loading: WorkspaceLoading });
 export const CharacterAnalyticsPanel = dynamic(() => import('./character-analytics-panel'), { loading: WorkspaceLoading });
 export const CloneAnalyticsPanel = dynamic(() => import('./clone-analytics-panel'), { loading: WorkspaceLoading });

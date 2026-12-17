@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { displayTextPrefix } from './overview-summary';
 import type { PersonalFreelance, PersonalFreelanceArgs, FreelanceFreshness } from './personal-freelance-types';
 
 const id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), count = z.number().int().min(0).max(1000);
@@ -8,7 +9,7 @@ const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 const timestamp = z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
 const states = ['Unspecified', 'Active', 'Closed', 'Completed', 'Expired', 'Deleted'] as const;
 const text = z.string().max(2048);
-const name = z.string().max(512).refine(value => Array.from(value).length <= 256 && !/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(value) && !Array.from(value).some(character => character.length === 1 && /[\ud800-\udfff]/.test(character)));
+const name = z.string().max(512).refine(value => displayTextPrefix(value, 256)?.truncated === false);
 const money = z.string().max(341).regex(/^(?:0|[1-9]\d{0,15})\.\d{2,324}$/).refine(value => {
   if (!/^(?:0|[1-9]\d{0,15})\.\d{2,324}$/.test(value)) return false;
   const [whole, fraction] = value.split('.');

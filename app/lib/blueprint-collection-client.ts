@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { isOverviewText } from './overview-summary';
 import type { BlueprintCollection, BlueprintCollectionArgs, BlueprintCollectionProgress } from './blueprint-collection-types';
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), id = count.min(1), rows = count.max(50000);
 const date = z.string().length(24).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
-const text = z.string().max(2048), name = z.string().min(1).max(512).refine(value => value.trim() === value && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value));
+const text = z.string().max(2048), name = z.string().min(1).max(512).refine(value => value.trim() === value && isOverviewText(value));
 const kind = z.enum(['original', 'copy', 'original_stack']);
 const argsSchema = z.strictObject({ characterId: id });
 const progressSchema = z.strictObject({ pagesRead: count.max(50), pagesExpected: id.nullable(), rowsReceived: rows, uniqueRecords: rows, duplicateRecords: rows, pageLimit: z.literal(50), rowLimit: z.literal(50000) });
@@ -28,16 +29,22 @@ const invalid = () => new ConnectionResponseError('The corporation blueprint col
 const invalidSelection = () => new ConnectionResponseError('Choose one connected character for corporation blueprints.');
 const safeError = (status: number) => new ConnectionResponseError(status === 401 ? 'Sign in again to load corporation blueprints.' : status === 404 ? 'This character is no longer connected. Reload connection status.' : status === 429 ? 'EVE is rate limiting requests. Wait before loading again.' : status === 413 ? 'The blueprint collection exceeded its response limit. No incomplete result was displayed.' : 'Corporation blueprints could not be collected. Try again or review the connection.', status);
 
-function validCounters(value: BlueprintCollectionProgress): boolean {
-  return value.rowsReceived === value.uniqueRecords + value.duplicateRecords && value.rowsReceived <= value.pagesRead * 1000 &&
-    (value.pagesExpected === null || value.pagesRead <= value.pagesExpected);
+function validCounters(value: BlueprintCollectionProgress, previous?: BlueprintCollectionProgress): boolean {
+  const { rowsReceived, uniqueRecords, duplicateRecords, pagesRead, pagesExpected } = value;
+  if (rowsReceived !== uniqueRecords + duplicateRecords || (rowsReceived > 0 && !uniqueRecords) ||
+      pagesRead > (pagesExpected ?? 1) || rowsReceived > pagesRead * 1000) return false;
+  if (previous && ((previous.pagesRead > 0 || previous.pagesExpected !== null) && previous.pagesExpected !== pagesExpected ||
+      uniqueRecords < previous.uniqueRecords || duplicateRecords < previous.duplicateRecords)) return false;
+  // An advertised multi-page feed can repeat records, but each accepted
+  // page must have contributed at least one row before deduplication.
+  const pages = pagesRead - (previous?.pagesRead ?? 0);
+  const received = rowsReceived - (previous?.rowsReceived ?? 0);
+  return pages >= 0 && received <= pages * 1000 && (pagesExpected === null || pagesExpected === 1 || received >= pages);
 }
 export function blueprintCollectionProgress(value: unknown, previous?: BlueprintCollectionProgress): BlueprintCollectionProgress {
-  const parsed = progressSchema.safeParse(value); if (!parsed.success || !validCounters(parsed.data)) throw invalid();
-  const current = parsed.data;
-  if (previous && (current.pagesRead < previous.pagesRead || current.rowsReceived < previous.rowsReceived || current.uniqueRecords < previous.uniqueRecords || current.duplicateRecords < previous.duplicateRecords ||
-      previous.pagesExpected !== null && current.pagesExpected !== previous.pagesExpected)) throw invalid();
-  return current;
+  const parsed = progressSchema.safeParse(value);
+  if (!parsed.success || !validCounters(parsed.data, previous)) throw invalid();
+  return parsed.data;
 }
 export function blueprintCollectionResponse(value: unknown, input: BlueprintCollectionArgs): BlueprintCollection {
   const selected = argsSchema.safeParse(input); if (!selected.success) throw invalidSelection();
@@ -150,7 +157,7 @@ export async function blueprintCollectionRequest(input: BlueprintCollectionArgs,
       const failure = errorEvent.safeParse(event); if (failure.success) throw safeError(failure.data.status);
       const terminal = resultEvent.safeParse(event); if (!terminal.success) throw invalid();
       result = blueprintCollectionResponse(terminal.data.result, input);
-      if (previous && (previous.pagesRead > result.coverage.pagesRead || previous.rowsReceived > result.coverage.rowsReceived || previous.uniqueRecords > result.coverage.uniqueRecords || previous.duplicateRecords > result.coverage.duplicateRecords || previous.pagesExpected !== null && previous.pagesExpected !== result.coverage.pagesExpected)) throw invalid();
+      if (previous && !validCounters(result.coverage, previous)) throw invalid();
     }
     await readBlueprintStreamLines(reader, controller.signal, line, invalid);
     controller.signal.throwIfAborted(); if (!result) throw invalid(); return result;

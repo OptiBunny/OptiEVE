@@ -1,5 +1,5 @@
 import { EveError, listConnections, readCharacterData } from './eve';
-import { analyticsCacheExpiry, analyticsCacheFreshness, overviewDate } from './overview-summary';
+import { analyticsCacheExpiry, analyticsCacheFreshness, isOverviewText, overviewDate } from './overview-summary';
 import { findPublishedManufacturingItem } from './manufacturing-catalog';
 import type { PlanetaryAnalytics, PlanetaryAnalyticsArgs, PlanetaryExtractor, PlanetarySchedule, PlanetarySource, PlanetaryType } from './planetary-analytics-types';
 
@@ -108,12 +108,17 @@ function colonyList(data: unknown, selected: PlanetaryAnalyticsArgs): { colony: 
   }
   return { colony, rows: data.length };
 }
-function typeName(id: number): string {
+function typeName(id: number, labels: Map<number, string>): string {
+  const cached = labels.get(id);
+  if (cached) return cached;
   const name = findPublishedManufacturingItem(id)?.name;
-  return typeof name === 'string' && name.length > 0 && name.length <= 512 && name.trim() === name && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name) ? name : `Type ${id}`;
+  const label = typeof name === 'string' && name.length > 0 && name.length <= 512 && name.trim() === name && isOverviewText(name) ? name : `Type ${id}`;
+  labels.set(id, label);
+  return label;
 }
 function layout(data: unknown) {
   if (!record(data) || !Array.isArray(data.pins) || data.pins.length > 1000 || !Array.isArray(data.links) || data.links.length > 5000 || !Array.isArray(data.routes) || data.routes.length > 5000) return invalid();
+  const labels = new Map<number, string>();
   const seen = new Set<number>(), extractors: (Omit<PlanetaryExtractor, 'reference'> & { privatePinId: number })[] = [];
   for (const pin of data.pins) {
     if (!record(pin) || !integer(pin.pin_id, 1) || seen.has(pin.pin_id) || !integer(pin.type_id, 1) || !finite(pin.latitude) || !finite(pin.longitude)) return invalid();
@@ -128,7 +133,7 @@ function layout(data: unknown) {
       heads.add(head.head_id);
     }
     const productTypeId = optionalInteger(details, 'product_type_id', 1);
-    extractors.push({ privatePinId: pin.pin_id, typeId: pin.type_id, typeName: typeName(pin.type_id), productTypeId, productName: productTypeId === null ? null : typeName(productTypeId), headCount: heads.size,
+    extractors.push({ privatePinId: pin.pin_id, typeId: pin.type_id, typeName: typeName(pin.type_id, labels), productTypeId, productName: productTypeId === null ? null : typeName(productTypeId, labels), headCount: heads.size,
       cycleTimeSeconds: optionalInteger(details, 'cycle_time'), quantityPerCycle: optionalInteger(details, 'qty_per_cycle'),
       installedAt: optionalDate(pin, 'install_time'), lastCycleStartedAt: optionalDate(pin, 'last_cycle_start'), expiresAt: optionalDate(pin, 'expiry_time') });
   }

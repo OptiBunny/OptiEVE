@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { ConnectionResponseError } from './connection-client';
+import { isOverviewText } from './overview-summary';
 import type { CloneAnalytics, CloneAnalyticsRequest, CloneImplant } from './clone-analytics-types';
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const id = count.min(1);
 const text = z.string().max(2048);
-const name = z.string().min(1).max(512).refine(value => value.trim() === value && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value));
+const name = z.string().min(1).max(512).refine(value => value.trim() === value && isOverviewText(value));
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/).refine(value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
 const status = z.enum(['ready', 'partial', 'needs_permission', 'unavailable', 'error']);
 const freshness = z.enum(['fresh', 'stale', 'unknown']);

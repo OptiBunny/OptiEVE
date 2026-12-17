@@ -132,13 +132,17 @@ export function createManufacturingEvaluationClock(read: () => number = Date.now
     get latestObservedAt() { return latestObservedAt; },
   };
 }
+function sourceExpiry(source: unknown, at: number) {
+  if (!record(source)) return null;
+  const observed = manufacturingExpiryTime(source.retrievedAt ?? source.checkedAt);
+  return observed === null || observed > at ? null : manufacturingExpiryTime(source.cacheExpires);
+}
 export function manufacturingSourceFreshness(sources: unknown, at: number, latestObservedAt = at): 'fresh' | 'stale' | 'unknown' {
   if (!Array.isArray(sources) || sources.length === 0) return 'unknown';
   let unknown = false;
   for (const source of sources) {
-    const expiry = record(source) ? manufacturingExpiryTime(source.cacheExpires) : null;
-    const observed = record(source) ? manufacturingExpiryTime(source.retrievedAt ?? source.checkedAt) : null;
-    if (observed === null || observed > at || expiry === null) unknown = true;
+    const expiry = sourceExpiry(source, at);
+    if (expiry === null) unknown = true;
     else if (expiry <= latestObservedAt) return 'stale';
   }
   return unknown ? 'unknown' : 'fresh';
@@ -177,8 +181,60 @@ export type ManufacturingPreparedAssessment = {
   /** Internal location proof from server-validated market responses, retained
    * separately when a joint plan replaces quotes with its shared allocations. */
   stationGeography: Array<{ stationId: number; regionId: number; sources: unknown }>;
+  jointMarketSources?: unknown[];
   stockComplete: boolean; stockByDivision: Record<string, Record<string, number>>; structureVerified: boolean; issues: string[];
 };
+
+// These summaries belong to the browser card, not the serialized assessment.
+// Never expose raw quote rows or use an order's validUntil as an ESI deadline.
+export const manufacturingCardClocks = Symbol('manufacturingCardClocks');
+export const manufacturingQuoteDeadline = Symbol('manufacturingQuoteDeadline');
+
+// Only the prices used by the browser scenario constrain its lifetime. A
+// replacement quote for all materials can expire before a smaller cash fill.
+function quoteDeadline(estimate: ReturnType<typeof estimateManufacturing>, evidence: ManufacturingEvidence['materials'], output: ManufacturingEvidence['output']) {
+  let earliest = Infinity;
+  const include = (depth: ManufacturingEvidence['output']) => {
+    if (!depth?.estimateReady || !('validUntil' in depth)) return;
+    const expires = manufacturingExpiryTime(depth.validUntil);
+    if (expires !== null) earliest = Math.min(earliest, expires);
+  };
+  const byType = new Map(evidence.map(row => [row.typeId, row]));
+  for (const material of estimate.materials) {
+    const row = byType.get(material.typeId);
+    if (!row) continue;
+    if (material.missingQuantity && material.additionalPurchaseISK !== null) include(row.purchaseMissing);
+    if (material.ownedUsedQuantity && material.ownedOpportunityISK !== null) include(row.sellOwned);
+  }
+  if (estimate.instantSale.grossRevenueISK !== null) include(output);
+  return Number.isFinite(earliest) ? new Date(earliest).toISOString() : null;
+}
+
+function publicClocks(snapshot: ManufacturingPreparedAssessment, completed: number, latest: number) {
+  const rows: { label: string; status: Source['freshness']; cacheExpires: string | null }[] = [];
+  function collect(label: string, groups: unknown[]) {
+    let earliest = Infinity, unknown = !groups.length;
+    for (const group of groups) {
+      if (!Array.isArray(group) || !group.length) { unknown = true; continue; }
+      for (const source of group) {
+        const expiry = sourceExpiry(source, completed);
+        if (expiry === null) unknown = true;
+        else earliest = Math.min(earliest, expiry);
+      }
+    }
+    if (Number.isFinite(earliest)) rows.push({ label, status: earliest <= latest ? 'stale' : 'fresh',
+      cacheExpires: new Date(earliest).toISOString() });
+    if (unknown) rows.push({ label, status: 'unknown', cacheExpires: null });
+  }
+  collect('Station market', [...snapshot.stationGeography.map(row => row.sources), ...(snapshot.jointMarketSources ?? [])]);
+  collect('Industry costs', [snapshot.industrySources]);
+  collect('Industry catalog', [[snapshot.catalogStatus]]);
+  return rows;
+}
+
+function uniqueDepths(materials: ManufacturingEvidence['materials'], output: ManufacturingEvidence['output']) {
+  return [...new Set([...materials.flatMap(material => [material.purchaseAll, material.purchaseMissing, material.sellOwned]), output])];
+}
 
 /** Revalidate immutable, server-derived evidence at a caller's shared completion instant. */
 export function finalizeManufacturingAssessment(prepared: ManufacturingPreparedAssessment, completedAt: number, latestObservedAt = completedAt) {
@@ -193,9 +249,17 @@ export function finalizeManufacturingAssessment(prepared: ManufacturingPreparedA
   for (const source of privateSources) if (source.freshness !== 'fresh') issues.push(`${source.entity} ${source.dataset}: freshness is ${source.freshness} at completion; it cannot establish current eligibility, stock or funding.`);
   if (!privateFresh(args.resourceEntity, args.resourceEntity === 'corporation' ? 'wallet_balances' : 'wallet_balance')) walletISK = null;
   if (!privateFresh('character', 'skills')) skills = null;
-  if (args.blueprintSource === 'owned' && !privateFresh(args.resourceEntity, 'blueprints')) plan.blueprint = { kind: 'unknown', accessConfirmed: false };
+  if (args.blueprintSource === 'owned' && !privateFresh(args.resourceEntity, 'blueprints')) {
+    plan.blueprint = { kind: 'unknown', accessConfirmed: false };
+    if (plan.materialEfficiency !== args.plan.materialEfficiency) {
+      // Recompute the same requirements as an initially unavailable blueprint.
+      // The estimator and joint allocator already require exact quote quantities.
+      plan.materialEfficiency = args.plan.materialEfficiency;
+      issues.push('Blueprint data expired during pricing. The estimate uses your requested material efficiency. Refresh to price any changed quantities.');
+    }
+  }
   if (args.manufacturingStructureId !== undefined && !privateFresh('character', 'structure')) structureVerified = false;
-  const depths = [...materials.flatMap(material => [material.purchaseAll, material.purchaseMissing, material.sellOwned]), output];
+  const depths = uniqueDepths(materials, output);
   // Location evidence remains independent of fillability and own-order review.
   // Retain its original provenance and recheck expiry; never carry a bare true
   // flag from an earlier assessment or accept location proof from the caller.
@@ -229,6 +293,8 @@ export function finalizeManufacturingAssessment(prepared: ManufacturingPreparedA
     blueprintSource: args.blueprintSource, structureSystemVerified: structureVerified, marketStationVerified, ownOrdersComplete: exclusionsVerified,
     ownOrderScope: 'Selected character and, for corporation resources, its current corporation; additional account exclusions require the explicit caller review.',
     catalog: { provenance: catalogProvenance, status: catalogStatus }, estimate, liquidity, privateSources,
+    [manufacturingCardClocks]: publicClocks(snapshot, completedAt, latestObservedAt),
+    [manufacturingQuoteDeadline]: quoteDeadline(estimate, materials, output),
     conditions: [...new Set(issues)],
     limitations: ['A scenario estimate is not realized profit, a trade, a job installation or a jointly affordable portfolio.', 'Blueprint job availability, facility service availability, delivery rights and hauling are not established by ownership or structure-info access.', 'Stock is restricted to selected verified facilities, offices or containers with bounded validated parent chains and inherited hangar divisions. Inaccessible or unresolved paths are never credited.', 'Different corporation wallet divisions and personal funds are never combined.', 'All account evidence stays in request memory; pagination snapshots may change between requests.'],
   };
@@ -297,6 +363,10 @@ export function createManufacturingAssessment(deps: ManufacturingAssessmentDepen
         }
         const p = legacy ? envelope : record(envelope.pagination) ? envelope.pagination : null;
         if (!p || !legacy && p.kind !== 'page' || p.page !== page || !integer(p.pages, page, 500)) return { rows, complete: false };
+        if (p.pages > 1 && !envelope.data.length) {
+          issues.push(`The ${entity} ${dataset} response included an empty page (${page} of ${p.pages}). Refresh to check the full set.`);
+          return { rows: [], complete: false };
+        }
         if (totalPages !== null && totalPages !== p.pages) return { rows: [], complete: false };
         totalPages = p.pages;
         if (page === totalPages) return { rows, complete: true };
@@ -360,7 +430,10 @@ export function createManufacturingAssessment(deps: ManufacturingAssessmentDepen
         const material = requirements.materials[nextMaterial++], quantity = stockComplete ? owned.get(material.typeId) ?? 0 : null;
         const used = quantity === null ? null : Math.min(quantity, material.requiredQuantity);
         const purchaseAll = await quote(material.typeId, material.requiredQuantity, 'buy_materials');
-        const purchaseMissing = used === null ? null : await quote(material.typeId, material.requiredQuantity - used, 'buy_materials');
+        // With no stock to consume, both cost scenarios use exactly the same
+        // order allocation, including any failure to establish its price.
+        const purchaseMissing = used === null ? null : used === 0 ? purchaseAll
+          : await quote(material.typeId, material.requiredQuantity - used, 'buy_materials');
         const sellOwned = used === null ? null : await quote(material.typeId, used, 'sell_output');
         materials.push({ typeId: material.typeId, ownedQuantity: quantity, purchaseAll, purchaseMissing, sellOwned });
       }
@@ -380,7 +453,7 @@ export function createManufacturingAssessment(deps: ManufacturingAssessmentDepen
     signal.throwIfAborted();
     const catalogStatus = await manufacturingAbortable(() => (deps.catalogStatus ?? readManufacturingCatalogStatus)({ signal }), signal);
     signal.throwIfAborted();
-    const stationGeography = [...materials.flatMap(material => [material.purchaseAll, material.purchaseMissing, material.sellOwned]), output]
+    const stationGeography = uniqueDepths(materials, output)
       .filter(depth => depth !== null && depth.stationId === args.marketStationId && depth.regionId === args.marketRegionId)
       .map(depth => ({ stationId: depth!.stationId, regionId: depth!.regionId, sources: (depth as unknown as { sources?: unknown }).sources ?? null }));
     const prepared: ManufacturingPreparedAssessment = { args, recipe, plan, materials, output, skills, industry, walletISK, privateSources, industrySources, catalogStatus, catalogProvenance: provenance, liquidity, exclusionsVerified, ownOrderIds: [...excluded], stationGeography, stockComplete, stockByDivision, structureVerified, issues };

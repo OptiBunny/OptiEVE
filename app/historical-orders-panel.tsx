@@ -1,6 +1,8 @@
 'use client';
 
+import EveRefresh from './eve-refresh';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import useAnalyticsRead from './use-analytics-read';
 import { ConnectionResponseError, type Character } from './lib/connection-client';
 import { historicalOrdersRequest } from './lib/historical-orders-client';
 import type { HistoricalOrders } from './lib/historical-orders-types';
@@ -9,13 +11,15 @@ const pageSize = 100;
 
 export function HistoricalOrderRows({ result }: { result: HistoricalOrders }) {
   const [query, setQuery] = useState(''), [side, setSide] = useState('all'), [state, setState] = useState('all');
-  const [offset, setOffset] = useState(0);
+  const [requestedOffset, setOffset] = useState(0);
   const names = useMemo(() => new Map(result.types.map(type => [type.typeId, type.name])), [result]);
   const matching = useMemo(() => {
     const term = query.trim().toLowerCase();
     return result.orders.filter(row => (side === 'all' || row.side === side) && (state === 'all' || row.state === state) &&
       (!term || String(row.typeId).includes(term) || names.get(row.typeId)?.toLowerCase().includes(term)));
   }, [result, names, query, side, state]);
+  const lastOffset = Math.floor(Math.max(0, matching.length - 1) / pageSize) * pageSize;
+  const offset = Math.min(requestedOffset, lastOffset);
   const shown = matching.slice(offset, offset + pageSize);
   return <section className="overview-card analytics-section">
     <h3>Orders on this page</h3>
@@ -32,8 +36,8 @@ export function HistoricalOrderRows({ result }: { result: HistoricalOrders }) {
           <td>{order.unitPriceISK}</td><td>{order.originalQuantity.toLocaleString()}</td><td>{order.remainingQuantity.toLocaleString()}</td></tr>)}</tbody>
       </table></div> : <p>{result.orders.length ? 'No orders match these filters.' : 'This page contains no personal orders.'}</p>}
     {matching.length > pageSize && <div className="analytics-pagination"><button type="button" className="small" disabled={offset === 0}
-      onClick={() => setOffset(n => Math.max(0, n - pageSize))}>Previous rows</button><button type="button" className="small"
-      disabled={offset + pageSize >= matching.length} onClick={() => setOffset(n => Math.min(Math.floor((matching.length - 1) / pageSize) * pageSize, n + pageSize))}>Next rows</button></div>}
+      onClick={() => setOffset(Math.max(0, offset - pageSize))}>Previous rows</button><button type="button" className="small"
+      disabled={offset === lastOffset} onClick={() => setOffset(Math.min(lastOffset, offset + pageSize))}>Next rows</button></div>}
   </section>;
 }
 
@@ -63,33 +67,33 @@ type Props = { characters: Character[]; openConnections: () => void };
 export default function HistoricalOrdersPanel({ characters, openConnections }: Props) {
   const [choice, setChoice] = useState(() => ({ characterId: characters[0]?.characterId ?? 0, page: '1' }));
   const { characterId, page } = choice;
-  const [result, setResult] = useState<HistoricalOrders | null>(null);
-  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [signedOut, setSignedOut] = useState(false);
-  const request = useRef<AbortController | null>(null);
+  const read = useAnalyticsRead<HistoricalOrders>();
+  const { result, busy } = read;
+  const [error, setError] = useState(''), [signedOut, setSignedOut] = useState(false);
   const selected = useRef<{ characterId: number; page: string } | null>(null);
   useLayoutEffect(() => {
     selected.current = choice;
-    return () => { selected.current = null; request.current?.abort(); request.current = null; };
+    return () => { selected.current = null; };
   }, [choice]);
   function clear() {
-    request.current?.abort(); request.current = null;
-    setBusy(false); setResult(null); setError(''); setSignedOut(false);
+    read.clear(); setError(''); setSignedOut(false);
   }
   const pageNumber = Number(page);
   const validPage = /^[1-9]\d{0,2}$/.test(page) && pageNumber <= 500;
-  async function load() {
+  async function load(refresh = false) {
     if (selected.current !== choice || !validPage || !characters.some(c => c.characterId === characterId)) return;
-    clear();
-    const controller = new AbortController(); request.current = controller; setBusy(true);
+    const controller = read.begin(refresh, clear);
+    if (!controller) return;
     try {
       const value = await historicalOrdersRequest({ characterId, page: pageNumber }, controller.signal);
-      if (request.current === controller && !controller.signal.aborted) setResult(value);
+      read.publish(controller, value);
     } catch (e) {
-      if (request.current === controller && !controller.signal.aborted) {
+      if (read.owns(controller)) {
+        if (refresh) clear();
         setError(e instanceof ConnectionResponseError ? e.message : 'Historical orders could not be loaded.');
         setSignedOut(e instanceof ConnectionResponseError && e.status === 401);
       }
-    } finally { if (request.current === controller) { request.current = null; setBusy(false); } }
+    } finally { read.finish(controller); }
   }
   return <section aria-labelledby="historical-orders-heading"><div className="overview-heading">
     <h2 id="historical-orders-heading">Historical orders</h2><button type="button" className="small" onClick={openConnections}>Connection settings</button></div>
@@ -102,10 +106,12 @@ export default function HistoricalOrdersPanel({ characters, openConnections }: P
         if (e.target.value === page) return; selected.current = null; clear(); setChoice({ characterId, page: e.target.value });
       }}/></label>
       <button type="button" className="button secondary" disabled={busy || !characterId || !validPage} onClick={() => void load()}>{busy ? 'Loading…' : result ? 'Refresh page' : 'Load history page'}</button>
-      {busy && <button type="button" className="small" onClick={clear}>Cancel</button>}
+      {busy && <button type="button" className="small" onClick={() => read.cancelPending(clear)}>Cancel</button>}
     </div>
     {!validPage && <p>Enter a whole page number from 1 to 500.</p>}
     {!characterId && <p>Connect a character to view historical orders.</p>}
+    <EveRefresh data={result} busy={busy} error={error}
+      onRefresh={() => result ? load(true) : undefined} cancel={read.cancel}/>
     {error && <div role="alert" className="alert">{error}{signedOut && <p><a href="/signin-with-chatgpt?return_to=%2F" target="_top">Sign in with ChatGPT</a></p>}</div>}
     {result && <HistoricalOrderResult result={result}/>}
   </section>;

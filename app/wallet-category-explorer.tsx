@@ -1,5 +1,5 @@
 'use client';
-import { useId, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { CashFlowBars } from './analytics-charts';
 import { formatISK } from './lib/analytics-client';
 import type { WalletAnalytics, WalletActivityCategoryId } from './lib/wallet-analytics-types';
@@ -24,8 +24,12 @@ export function walletCategoryView(data: WalletAnalytics, category: CategorySele
 /** The parent keys this child to its loaded result; local filters never fetch or persist data. */
 export default function WalletCategoryExplorer({ data }: { data: WalletAnalytics }) {
   const prefix = useId(), [category, setCategory] = useState<CategorySelection>('all'), [date, setDate] = useState('all'), [page, setPage] = useState(0);
-  if (!['ready', 'partial'].includes(data.status) || data.coverage.kind === 'unavailable') return <section><h3>Category and day explorer</h3><p>Category/day observations are unavailable. No counts or cash-flow values are inferred.</p></section>;
-  const view = walletCategoryView(data, category, date), chartDaily = view.daily.slice(-CHART_DATES), omittedDates = view.daily.length - chartDaily.length;
+  const available = ['ready', 'partial'].includes(data.status) && data.coverage.kind !== 'unavailable';
+  const view = useMemo(() => available ? walletCategoryView(data, category, date) : null, [available, data, category, date]);
+  const dayOptions = useMemo(() => data.daily.map(row =>
+    <option key={row.date} value={row.date}>{row.date}</option>), [data.daily]);
+  if (!view) return <section><h3>Category and day explorer</h3><p>Category/day observations are unavailable. No counts or cash-flow values are inferred.</p></section>;
+  const chartDaily = view.daily.slice(-CHART_DATES), omittedDates = view.daily.length - chartDaily.length;
   const lastPage = Math.max(0, Math.ceil(view.cells.length / TABLE_SIZE) - 1), currentPage = Math.min(page, lastPage), shown = view.cells.slice(currentPage * TABLE_SIZE, (currentPage + 1) * TABLE_SIZE);
   const categoryLabel = category === 'all' ? 'all categories' : view.labels.get(category) ?? category;
   const scope = `${date === 'all' ? 'all returned UTC days' : date} · ${categoryLabel}`;
@@ -36,8 +40,8 @@ export default function WalletCategoryExplorer({ data }: { data: WalletAnalytics
     <h3 id={prefix + '-heading'}>Category and day explorer</h3>
     <p className="overview-hint">Explore actual category/day intersections in this selected journal page. Filters change only this explorer; the returned-page totals and net chart above keep their full-page scope. Missing intersections are absent observations, not zero activity.</p>
     <div className="overview-controls">
-      <div><label htmlFor={prefix + '-category'}>Activity category</label><select id={prefix + '-category'} data-wallet-filter="category" value={category} onChange={event => chooseCategory(event.target.value as CategorySelection)}><option value="all">All returned categories</option>{data.categories.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></div>
-      <div><label htmlFor={prefix + '-date'}>UTC day</label><select id={prefix + '-date'} data-wallet-filter="date" value={date} onChange={event => chooseDate(event.target.value)}><option value="all">All returned days</option>{data.daily.map(row => <option key={row.date} value={row.date}>{row.date}</option>)}</select></div>
+      <div><label htmlFor={prefix + '-category'}>Activity category</label><select id={prefix + '-category'} data-wallet-filter="category" value={category} onChange={event => chooseCategory(event.target.value as CategorySelection)}><option value="all">All returned categories</option>{category !== 'all' && !view.labels.has(category) && <option value={category}>{category} · no current matches</option>}{data.categories.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></div>
+      <div><label htmlFor={prefix + '-date'}>UTC day</label><select id={prefix + '-date'} data-wallet-filter="date" value={date} onChange={event => chooseDate(event.target.value)}><option value="all">All returned days</option>{date !== 'all' && !data.daily.some(row => row.date === date) && <option value={date}>{date} · no current matches</option>}{dayOptions}</select></div>
       <button className="small" disabled={category === 'all' && date === 'all' && currentPage === 0} onClick={reset}>Reset explorer</button>
     </div>
     <p role="status">Selected observations: {scope}. {view.cells.length} of {data.categoryDaily.length} observed category/day intersections.</p>

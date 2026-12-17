@@ -146,8 +146,27 @@ export function extractionRows(data: unknown) {
     return { structure: row.structure_id as number, moon: row.moon_id, ...schedule };
   });
 }
+// The Unicode flag keeps valid supplementary pairs intact. Only isolated
+// surrogate halves, directional controls and line-breaking controls are removed.
+const displayControls = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]/gu;
+export function isOverviewText(value: string) {
+  return value.search(displayControls) === -1;
+}
+
+// Check the entire original, including any suffix outside the preview.
+// Labels use code points, while the overview table below limits UTF-16 units.
+export function displayTextPrefix(value: string, maximum: number) {
+  if (!isOverviewText(value)) return null;
+  if (value.length <= maximum) return { text: value, truncated: false };
+  let end = 0;
+  for (let count = 0; count < maximum && end < value.length; count++) {
+    end += value.codePointAt(end)! > 0xffff ? 2 : 1;
+  }
+  return { text: value.slice(0, end), truncated: end < value.length };
+}
+
 export function boundedOverviewText(value: string, maximum = 256): string {
-  const clean = value.normalize('NFC').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ').trim();
+  const clean = value.normalize('NFC').replace(displayControls, ' ').trim();
   // A supplementary character starting in the last slot needs two UTF-16 units.
   const lastPoint = clean.codePointAt(maximum - 1);
   return clean.slice(0, lastPoint !== undefined && lastPoint > 0xffff ? maximum - 1 : maximum);

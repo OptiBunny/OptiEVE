@@ -39,8 +39,9 @@ executable. Use a private, writable directory and keep the whole profile
 together. Never redistribute a used folder. Windows key protection can
 prevent a profile from opening under another account or on another PC.
 Each Portable folder has its own profile, separate from Setup. Disconnect
-removes the selected character’s connection and saved history and cancels
-your pending sign-ins in the active profile only. Other copies and backups
+removes the selected character’s connection, saved wallet history, supply
+profiles and pending trips. It also cancels your pending sign-ins in the
+active profile only. Other copies and backups
 keep their data. Neither disconnect nor removal revokes access at EVE.
 
 ## Who can read a hosted character?
@@ -66,14 +67,19 @@ responses, caches and stored records.
 Saved wallet history starts disabled. Users choose a retention period and
 capture events manually. Reads omit expired events before a later history
 change removes them from storage. Pausing keeps existing records. Confirming
-disconnect erases that character’s saved history and authorization and cancels
-the user’s pending sign-ins in this hosted instance only. Other profiles and
+disconnect erases that character’s authorization, wallet history, supply
+profiles and pending trips. It cancels the user’s pending sign-ins in this
+hosted instance only. Other profiles and
 instances are unaffected. Cancel leaves the connection intact. Revoking
 the application grant at EVE is a separate step.
 
 ## Where can information escape?
 
-- D1 holds encrypted tokens, flow secrets and saved wallet payloads. Names,
+- Supply Manager stores pending trips separately from saved preferences.
+  An open report can include a cargo manifest. Deleting a profile leaves
+  trips on hold until the user clears them or disconnects the character.
+- The app encrypts tokens, flow secrets, saved wallet payloads, supply profile
+  contents and trip reports before storing them in D1. Character names,
   associations and grant metadata can still identify people. Protect backups
   and the token key separately. Anyone with both can recover encrypted data.
 - Treat player text in mail, names and descriptions as untrusted input.
