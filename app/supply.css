@@ -105,6 +105,19 @@ body:has(.dispatch-shell), .dispatch-shell {
 .sm-refresh label { flex: 1 1 300px }
 .supply input[type=checkbox] { width: 17px; height: 17px; flex-shrink: 0; accent-color: var(--sm-fg) }
 .sm-note:not(:empty) { margin-top: 14px; padding: 12px 14px; background: var(--sm-soft); border-radius: 8px }
+.supply .sm-reference {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 8px 12px;
+  border-inline-start: 3px solid var(--sm-warning);
+  background: var(--sm-bg);
+  color: var(--sm-warning);
+  font-size: 14px;
+}
+@media (max-height: 450px) {
+  .supply .sm-reference { position: static }
+}
 .sm-results .sm-tabs { gap: 6px; margin: 17px 0 23px }
 .sm-results .sm-tabs button { border: 0; border-radius: 999px; font-size: 14px; color: var(--sm-muted); padding: 8px 14px; background: transparent }
 .sm-results .sm-tabs button[aria-pressed=true] { color: var(--sm-fg); background: var(--sm-pressed); font-weight: 600 }

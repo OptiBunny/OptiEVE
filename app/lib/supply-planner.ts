@@ -2,6 +2,7 @@ import type {
   SupplyCoverage, SupplyEvidence, SupplyHaul, SupplyLeg, SupplyMaterial, SupplyPlan,
   SupplyPriority, SupplyPurchase, SupplyRequest, SupplyRule, SupplySurplus, SupplyUrgency,
 } from './supply-types';
+import type { SavedTrip } from './supply-trip-data';
 
 const priorities: SupplyPriority[] = ['Production', 'Upcoming', 'Factory', 'Reserve'];
 const purposes: SupplyPriority[] = [...priorities, 'Surplus'];
@@ -19,9 +20,9 @@ function coveragePercent(free: number, demand: number, target: number) {
   if (target) return 100 * Math.max(0, free - demand) / target;
   return demand ? 100 * free / demand : null;
 }
-function factoryUrgency(percent: number | null): SupplyUrgency {
-  if (percent === null || percent >= 80) return 'Low';
-  return percent < 25 ? 'Critical' : percent < 50 ? 'High' : 'Medium';
+function factoryUrgency(percent: number | null, bands?: SupplyRequest['priorityBands']): SupplyUrgency {
+  if (percent === null || percent >= (bands?.medium ?? 80)) return 'Low';
+  return percent < (bands?.critical ?? 25) ? 'Critical' : percent < (bands?.high ?? 50) ? 'High' : 'Medium';
 }
 function replenishUrgency(percent: number | null): SupplyUrgency {
   if (percent === null || percent >= 100) return 'Low';
@@ -42,10 +43,36 @@ function cents(value: string) {
 
 const isk = (n: bigint) => `${n / 100n}.${String(n % 100n).padStart(2, '0')}`;
 const ceilDiv = (a: bigint, b: bigint) => (a + b - 1n) / b;
-function target(value: string, rule: SupplyRule, sell: bigint | null) {
+function target(value: string, rule: Pick<SupplyRule, 'unit'>, sell: bigint | null, roundDown = false) {
   if (rule.unit === 'units') return units(Number(value));
   const amount = cents(value);
-  return !amount ? 0 : sell ? units(Number(ceilDiv(amount, sell))) : null;
+  if (!amount) return 0;
+  if (!sell) return null;
+  const count = roundDown ? amount / sell : ceilDiv(amount, sell);
+  return count <= 1_000_000_000_000n ? Number(count) : null;
+}
+
+function forecastTargets(
+  config: NonNullable<SupplyRequest['forecast']>, usage: SupplyMaterial['usage'], price: bigint | null,
+  free: number | null, planned: number, max: number | null, enabled: boolean, stocked: boolean,
+): NonNullable<SupplyCoverage['forecast']> {
+  const unavailable = { applied: false, factory: null, reserve: null, remainingDays: null, valueISK: null };
+  if (!usage?.units || usage.starts < 2 || usage.basis === 'unknown')
+    return { ...unavailable, reason: 'Need at least two verified job starts. Using fixed targets.' };
+  const count = BigInt(units(usage.units));
+  const cover = (days: number) => Number(ceilDiv(count * BigInt(days + config.leadDays) *
+    BigInt(100 + config.safetyPercent), BigInt(config.windowDays * 100)));
+  const factory = Math.min(max ?? Infinity, cover(config.factoryDays));
+  const reserve = stocked ? cover(config.reserveDays) : 0;
+  if (factory > 1e12 || reserve > 1e12)
+    return { ...unavailable, reason: 'Estimate exceeds the planning range. Using fixed targets.' };
+  const applied = config.apply && enabled && free !== null;
+  return {
+    applied, factory, reserve,
+    remainingDays: free === null ? null : Math.max(0, free - planned) * config.windowDays / usage.units,
+    valueISK: price ? isk(count * price) : null,
+    reason: applied ? 'Using forecast cover within manual limits.' : 'For comparison only. Using fixed targets.',
+  };
 }
 
 // Visit parents before their inputs. A shared component sees all requests
@@ -140,11 +167,11 @@ function fundOrders(request: SupplyRequest, wallet: string | null, purchases: Pu
       let high = limit;
       while (low < high) {
         const mid = Math.ceil((low + high) / 2);
-        if (cost(bid, mid * line.lot) - paid <= balance) low = mid;
+        if (cost(bid, Math.min(line.quantity, mid * line.lot)) - paid <= balance) low = mid;
         else high = mid - 1;
       }
       line.affordableLots = low;
-      line.fundedQuantity = low * line.lot;
+      line.fundedQuantity = Math.min(line.quantity, low * line.lot);
       const funded = cost(bid, line.fundedQuantity);
       line.fundedISK = isk(funded);
       balance -= funded - paid;
@@ -156,7 +183,7 @@ function fundOrders(request: SupplyRequest, wallet: string | null, purchases: Pu
   } else plan.issues.push('Wallet unavailable. Affordable quantities are unknown.');
 }
 
-type Site = { id: number; free: number; deliveries: number; keep: number };
+type Site = { id: number; free: number; deliveries: number; keep: number; room?: number };
 export function decimal(value: number | string) {
   const [digits, power = '0'] = String(value).split('e');
   const [whole, fraction = ''] = digits.split('.');
@@ -211,10 +238,10 @@ function assignedFreight(request: SupplyRequest, item: SupplyMaterial): Freight[
 // The lower target drives replenishment. The upper threshold protects stock
 // already present and never creates additional demand. Keep a whole unit when
 // the threshold falls inside a unit's value, then protect committed inputs once.
-function excess(onHand: number, price: bigint, threshold: bigint, coverage: SupplyCoverage) {
-  const upper = ceilDiv(threshold, price);
-  if (upper >= BigInt(onHand) || coverage.factoryTarget === null) return 0;
-  const keep = Math.max(Number(upper), coverage.factoryTarget);
+function excess(onHand: number, coverage: SupplyCoverage) {
+  const upper = coverage.factoryMax?.keep;
+  if (upper == null || upper >= onHand || coverage.factoryTarget === null) return 0;
+  const keep = Math.max(upper, coverage.factoryTarget);
   return Math.max(0, onHand - keep - coverage.reserved - coverage.demand - coverage.upcoming - coverage.ingredients);
 }
 
@@ -242,7 +269,8 @@ export function measureHaul(line: SupplyHaul, item: SupplyMaterial, capacity: nu
 
 function allocatePhysical(
   item: SupplyMaterial, sites: Site[], needs: number[], coverage: SupplyCoverage,
-  factoryPercent: number | null, freight: Freight[], transferLimit: number | null, plan: SupplyPlan, hub?: number,
+  factoryPercent: number | null, freight: Freight[], transferLimit: number | null, plan: SupplyPlan,
+  bands: SupplyRequest['priorityBands'], hub?: number,
 ) {
   const [factory, ...sources] = sites;
   const moves = new Map<string, SupplyHaul>();
@@ -251,12 +279,18 @@ function allocatePhysical(
   // divisions are separate and already have an explicit destination.
   for (const row of freight) {
     const toFactory = row.to === factory.id;
-    const toReserve = coverage.reserves.some(r => r.locationId === row.to);
+    const toReserve = coverage.reserves.find(r => r.locationId === row.to);
+    const allocated = inbound.get(row.to) ?? 0;
+    const room = (toFactory ? factory.room : toReserve?.band?.room) ?? Infinity;
+    if (row.quantity > room - allocated) {
+      plan.issues.push(item.name + ' · Division ' + row.division + ' exceeds the available capacity at ' + row.to + '. Review before moving.');
+      continue;
+    }
     inbound.set(row.to, units((inbound.get(row.to) ?? 0) + row.quantity));
     plan.hauling.push({
       ...row, typeId: item.typeId, name: item.name, factoryPercent,
       priority: toFactory ? priorityOf(needs) ?? 'Factory' : toReserve ? 'Reserve' : 'Surplus',
-      urgency: toFactory ? factoryUrgency(factoryPercent) : toReserve ? 'Storage replenishment' : 'Low',
+      urgency: toFactory ? factoryUrgency(factoryPercent, bands) : toReserve ? 'Storage replenishment' : 'Low',
       deliveries: 0, volumeM3: null, trips: null,
     });
   }
@@ -267,7 +301,7 @@ function allocatePhysical(
     const key = from.id + '/' + to.id;
     const line: SupplyHaul = moves.get(key) ?? {
       typeId: item.typeId, name: item.name, priority, from: from.id, to: to.id,
-      factoryPercent, urgency: to === factory ? factoryUrgency(factoryPercent) : 'Storage replenishment',
+      factoryPercent, urgency: to === factory ? factoryUrgency(factoryPercent, bands) : 'Storage replenishment',
       quantity: 0, deliveries: 0, volumeM3: null, trips: null,
     };
     from.free -= take;
@@ -298,12 +332,25 @@ function allocatePhysical(
   if (transferLimit !== null) factory.keep = Math.max(0, factory.free - transferLimit);
   for (const reserve of coverage.reserves) {
     const site = sources.find(s => s.id === reserve.locationId)!;
-    let gap = Math.max(0, site.keep - site.free - (inbound.get(site.id) ?? 0));
+    const band = reserve.band;
+    const assigned = inbound.get(site.id) ?? 0;
+    if (band) {
+      band.triggered = site.free < band.minimum;
+      // Do not assume a proposed withdrawal has already cleared space.
+      band.room = Math.max(0, band.room - assigned);
+    }
+    let gap = band ? (band.triggered ? band.room : 0) : Math.max(0, site.keep - site.free - assigned);
     for (const source of sites) {
-      if (source !== site) gap -= transfer(source, site, gap, 'Reserve');
+      if (source !== site) {
+        const moved = transfer(source, site, gap, 'Reserve');
+        gap -= moved;
+        if (band) band.room -= moved;
+      }
     }
     reserve.short = gap;
-    needs[3] = units(needs[3] + gap);
+    // At most eight site gaps. Check their combined size after applying
+    // pending supply so an oversized refill cannot discard other materials.
+    needs[3] += gap;
   }
   plan.hauling.push(...moves.values());
   return factoryShort;
@@ -334,23 +381,28 @@ function allocateSurplus(
   if (!request.surplus) return;
   const { factoryId, marketStationId } = request;
   const { saleStationId = factoryId } = request.surplus;
-  const threshold = cents(request.surplus.thresholdISK), cap = cents(request.surplus.orderCapISK);
+  const cap = cents(request.surplus.orderCapISK);
   for (const coverage of plan.coverage) {
     const { typeId, name, policy, demand, upcoming, ingredients, factoryTarget } = coverage;
-    if (rules.get(typeId)?.purpose) continue;
+    if (rules.get(typeId)?.purpose || coverage.markerSites?.includes(factoryId)) continue;
     const item = items.get(typeId)!;
     const onHand = item.stock.find(s => s.locationId === factoryId)?.available ?? null;
     if (onHand === 0) continue;
     const price = prices.get(typeId);
     const value = onHand !== null && price ? BigInt(units(onHand)) * price : null;
-    if (value !== null && value <= threshold) continue;
+    const upper = coverage.factoryMax!;
+    if (onHand !== null && (upper.unit === 'units' ? onHand <= Number(upper.amount)
+      : value !== null && value <= cents(upper.amount))) continue;
     const row: SupplySurplus = {
       typeId, name, onHand, valueISK: value === null ? null : isk(value),
       protectedUnits: null, available: null, action: 'Review', quantity: 0, grossISK: null, remaining: null,
       reason: onHand === null ? 'Confirm factory inventory before checking the threshold.' : 'A current market price is required to value factory stock.',
     };
     plan.surplus.push(row);
-    if (value === null || onHand === null || !price) continue;
+    if (onHand === null || (value === null && upper.unit === 'ISK')) continue;
+    const route = rules.get(typeId)?.surplusRoute;
+    if (route === 'hold') { row.reason = 'Hold excess at the factory under the material rule.'; continue; }
+    const store = policy === 'buy' || route === 'storage';
     if (deferred.has(typeId)) {
       row.reason = 'Deferred production may require these inputs. Confirm the full recipe and commitments first.';
       continue;
@@ -359,7 +411,7 @@ function allocateSurplus(
       row.reason = 'Choose one explicit buy or make policy before moving excess stock.';
       continue;
     }
-    if (policy === 'buy' && (coverage.reserves.length !== 1 || coverage.reserves[0].available === null)) {
+    if (store && (coverage.reserves.length !== 1 || coverage.reserves[0].available === null)) {
       row.reason = 'Select one verified reserve storage location for purchased overflow.';
       continue;
     }
@@ -370,43 +422,49 @@ function allocateSurplus(
     const workingHauls = plan.hauling.filter(h => h.typeId === typeId && h.division === undefined && h.from === factoryId);
     // Purchased overflow extends the ordinary storage load. Manufactured
     // stock already sent to satisfy reserve minima cannot also be sold.
-    const committed = policy === 'buy' ? 0 : workingHauls.reduce((n, h) => n + h.quantity - h.deliveries, 0);
-    const available = Math.max(0, excess(onHand, price, threshold, coverage) - committed);
+    const committed = store ? 0 : workingHauls.reduce((n, h) => n + h.quantity - h.deliveries, 0);
+    const available = Math.max(0, excess(onHand, coverage) - committed);
     row.protectedUnits = onHand - available;
     row.remaining = row.available = available;
     if (!available) { row.reason = 'The upper stock limit, commitments and planned transfers protect all on-hand stock.'; continue; }
 
-    const send = (to: number, quantity: number, purpose?: SupplyHaul['purpose']) => {
+    // A sales venue may also be a capped reserve. Share the remaining
+    // capacity with ordinary refills, assigned freight and earlier moves.
+    const send = (to: number, requested: number, purpose?: SupplyHaul['purpose']) => {
       if (plan.hauling.some(h => h.typeId === typeId && h.from === to && h.to === factoryId)) {
         row.reason = 'Resolve the opposing factory shipment before moving more stock.';
-        return false;
+        return 0;
       }
-      const existing = workingHauls.find(h => h.to === to && h.priority === 'Reserve');
-      if (!purpose && existing) {
-        existing.quantity = quantity;
-        return true;
-      }
-      if (!item.volumeM3 || item.volumeM3 <= 0 || !Number.isFinite(item.volumeM3 * quantity)) {
+      const existing = !purpose ? workingHauls.find(h => h.to === to && h.priority === 'Reserve') : undefined;
+      const already = existing?.quantity ?? 0;
+      const band = coverage.reserves.find(r => r.locationId === to)?.band;
+      const quantity = band ? Math.min(requested, band.room + already) : requested;
+      if (!quantity) { row.reason = 'Reserve ceiling reached. More storage capacity is required.'; return 0; }
+      if (!existing && (!item.volumeM3 || item.volumeM3 <= 0 || !Number.isFinite(item.volumeM3 * quantity))) {
         row.reason = 'Confirm a usable unit volume before hauling surplus.';
-        return false;
+        return 0;
       }
-      plan.hauling.push({
+      if (band) band.room -= quantity - already;
+      if (existing) existing.quantity = quantity;
+      else plan.hauling.push({
         typeId, name, from: factoryId, to, quantity, deliveries: 0,
         ...(purpose ? { purpose } : {}), priority: purpose ? 'Surplus' : 'Reserve',
         urgency: purpose ? 'Low' : 'Storage replenishment',
         factoryPercent: coveragePercent(coverage.factoryAvailable!, demand + upcoming + ingredients, factoryTarget),
         volumeM3: null, trips: null,
       });
-      return true;
+      return quantity;
     };
-    if (policy === 'buy') {
+    if (store) {
       const storageId = coverage.reserves[0].locationId;
-      if (!send(storageId, available)) continue;
+      const amount = send(storageId, available);
+      if (!amount) continue;
       row.storageId = storageId;
       row.action = 'Haul to storage';
-      row.quantity = available;
-      row.remaining = 0;
-      row.reason = 'Return purchased overflow to reserve storage. This includes any minimum replenishment from the factory.';
+      row.quantity = amount;
+      row.remaining = available - amount;
+      row.reason = row.remaining ? 'Reserve ceiling reached. More storage capacity is required for the rest.'
+        : 'Return overflow to reserve storage. This includes any minimum replenishment from the factory.';
       continue;
     }
     if (!item.recipe?.inputs.length || !(item.blueprint === 'original' || item.blueprint === 'copy' && (item.copyRuns ?? 0) > 0)) {
@@ -414,27 +472,31 @@ function allocateSurplus(
       continue;
     }
     if (typeof item.ownLocalSell !== 'boolean') { row.reason = 'Local sell listings could not be verified.'; continue; }
-    if (!item.ownLocalSell) {
+    if (!item.ownLocalSell && route !== 'market') {
       const local = item.localSellISK ? cents(item.localSellISK) : null;
       if (!local) { row.reason = 'A current competitive local sell price is required.'; continue; }
-      const quantity = Math.min(available, Number(cap / local));
-      if (!quantity) { row.reason = 'One whole unit would exceed the local order cap.'; continue; }
-      if (saleStationId !== factoryId && !send(saleStationId, quantity, 'local sale')) continue;
+      const requested = Math.min(available, Number(cap / local));
+      if (!requested) { row.reason = 'One whole unit would exceed the local order cap.'; continue; }
+      const quantity = saleStationId === factoryId ? requested : send(saleStationId, requested, 'local sale');
+      if (!quantity) continue;
       row.action = 'Sell locally';
       row.quantity = quantity;
       row.grossISK = isk(BigInt(quantity) * local);
       row.remaining = available - quantity;
-      row.reason = 'One local order at the competing sell price. Reassess any remainder after the order fills.';
+      row.reason = quantity < requested ? 'Local sale limited by available reserve capacity at the selling station.'
+        : 'One local order at the competing sell price. Reassess any remainder after the order fills.';
       continue;
     }
     if (factoryId === marketStationId) { row.reason = 'The factory is the market. Preserve the existing local order.'; continue; }
-    if (!send(marketStationId, available, 'surplus')) continue;
+    const shipped = send(marketStationId, available, 'surplus');
+    if (!shipped) continue;
     row.action = 'Haul to market';
-    row.quantity = available;
-    row.remaining = 0;
-    row.reason = 'Preserve the existing local sell order. Move only uncommitted factory stock to market.';
+    row.quantity = shipped;
+    row.remaining = available - shipped;
+    row.reason = row.remaining ? 'Export limited by available reserve capacity at the market.'
+      : item.ownLocalSell ? 'Preserve the existing local sell order. Move only uncommitted factory stock to market.'
+      : 'The material rule sends excess stock directly to the market.';
   }
-  plan.surplus.sort(rankSurplus);
 }
 
 export function rankSurplus(a: SupplySurplus, b: SupplySurplus) {
@@ -463,8 +525,9 @@ function allocateFinished(
     if (!purpose) continue;
     const item = items.get(typeId)!, product = item.product;
     const working = (id: number) => item.stock.find(s => s.locationId === id)?.available ?? null;
-    const atHub = working(hub), factory = working(factoryId);
-    const stage = stagingId === undefined || stagingId === factoryId || stagingId === hub ? 0 : working(stagingId);
+    const usable = (id: number) => coverage.markerSites?.includes(id) ? 0 : working(id);
+    const atHub = working(hub), factory = usable(factoryId);
+    const stage = stagingId === undefined || stagingId === factoryId || stagingId === hub ? 0 : usable(stagingId);
     const row: Finished = {
       typeId, name, protectedUnits: null, quantity: 0, atHub,
       reason: 'Confirm the manufacturing recipe, production evidence, job status and hub listings before export.',
@@ -486,15 +549,24 @@ function allocateFinished(
     }
     const outgoing = plan.hauling.filter(h => h.typeId === typeId && h.division === undefined);
     const sent = (from: number) => outgoing.filter(h => h.from === from).reduce((n, h) => n + h.quantity - h.deliveries, 0);
-    row.protectedUnits = Math.min(factory, factoryTarget + demand + upcoming + ingredients + reserved + sent(factoryId));
+    const keep = coverage.factoryMax?.manual ? coverage.factoryMax.keep ?? factory : factoryTarget;
+    const hold = rules.get(typeId)?.surplusRoute === 'hold';
+    row.protectedUnits = hold ? factory : Math.min(factory, keep + demand + upcoming + ingredients + reserved + sent(factoryId));
     const remaining = factory - row.protectedUnits;
     const shipments = [{ from: factoryId, quantity: remaining }];
     if (stagingId !== undefined && stage) {
-      const keep = request.reserveIds.includes(stagingId) ? coverage.reserveTarget ?? 0 : 0;
-      shipments.push({ from: stagingId, quantity: Math.max(0, stage - sent(stagingId) - keep) });
+      const reserve = coverage.reserves.find(r => r.locationId === stagingId);
+      const keepStage = reserve ? reserve.band?.ceiling ?? coverage.reserveTarget ?? 0 : 0;
+      shipments.push({ from: stagingId, quantity: Math.max(0, stage - sent(stagingId) - keepStage) });
     }
-    for (const { from, quantity } of shipments) {
-      if (!quantity || from === hub) continue;
+    const band = coverage.reserves.find(r => r.locationId === hub)?.band;
+    let limited = false;
+    for (const { from, quantity: requested } of shipments) {
+      if (!requested || from === hub) continue;
+      const quantity = Math.min(requested, band?.room ?? Infinity);
+      if (quantity < requested) limited = true;
+      if (!quantity) continue;
+      if (band) band.room -= quantity;
       plan.hauling.push({
         typeId, name, from, to: hub, quantity, deliveries: 0, purpose: 'finished', priority: 'Surplus', urgency: 'Low',
         factoryPercent: coveragePercent(coverage.factoryAvailable!, demand + upcoming + ingredients, factoryTarget),
@@ -502,17 +574,61 @@ function allocateFinished(
       });
       row.quantity += quantity;
     }
-    row.reason = row.quantity ? 'Send only uncommitted physical stock to the hub.' : 'No uncommitted working stock remains to send.';
+    row.reason = limited ? 'Export limited by available reserve capacity at the hub.'
+      : row.quantity ? 'Send only uncommitted physical stock to the hub.' : 'No uncommitted working stock remains to send.';
+    if (hold) row.reason += ' Hold factory stock under the material rule.';
     if (factory + stage > product.delivered) row.reason += ' Observed units exceed delivered job output. Verify the stacks before pickup.';
   }
   plan.finished.sort(rankFinished);
 }
 
-export function planSupply(request: SupplyRequest, evidence: SupplyEvidence): SupplyPlan {
-  return allocateSupply(request, evidence, false);
+// Reserve the stock for its intended use even when the trip must wait.
+// Evaluate the final combined move once, after overflow and sale allocations
+// and before splitting it into ship loads. No balance carries across reads.
+function deferSmallTransfers(request: SupplyRequest, plan: SupplyPlan, prices: Map<number, bigint | null>, rules: Map<number, SupplyRule>) {
+  const { factoryId, reserveIds } = request;
+  plan.hauling = plan.hauling.filter(({ from, to, typeId, division, purpose, quantity }) => {
+    if (division !== undefined || purpose ||
+        !(from === factoryId && reserveIds.includes(to) || to === factoryId && reserveIds.includes(from))) return true;
+    const override = rules.get(typeId)?.minimumTransferISK;
+    const minimum = cents(override ?? request.minimumTransferISK ?? '0');
+    if (!minimum) return true;
+    const price = prices.get(typeId);
+    const value = price ? price * BigInt(quantity) : null;
+    if (value !== null && value >= minimum) return true;
+
+    const coverage = plan.coverage.find(row => row.typeId === typeId)!;
+    (coverage.deferredTransfers ??= []).push({ from, to, quantity, valueISK: value === null ? null : isk(value),
+      ...(override ? { minimumISK: override } : {}) });
+    const storage = plan.surplus.find(row => row.typeId === typeId && row.action === 'Haul to storage' && row.storageId === to);
+    if (storage) {
+      storage.action = 'Review';
+      storage.remaining = storage.available;
+      storage.quantity = 0;
+      storage.reason = 'Storage transfer deferred. The overflow is below the reserve transfer minimum.';
+    }
+    return false;
+  });
 }
 
-function allocateSupply(request: SupplyRequest, evidence: SupplyEvidence, protectAll: boolean): SupplyPlan {
+export function planSupply(request: SupplyRequest, evidence: SupplyEvidence, pendingTrips: SavedTrip[] = []): SupplyPlan {
+  const held = new Set<number>();
+  // Only an earlier snapshot is uncertain. Same-snapshot loads are already
+  // debited by remainingPlan. Never count them a second time against a cap.
+  if (pendingTrips.length && (request.forecast || request.reserveBands?.length ||
+      request.rules.some(r => r.factoryMax !== undefined || r.reserveBands?.length || r.reorder !== undefined))) {
+    const sites = new Set([request.factoryId, request.marketStationId, request.stagingId,
+      ...request.reserveIds, ...request.pickupIds, ...request.deliveryIds]);
+    for (const trip of pendingTrips) {
+      if (!sites.has(trip.from) && !sites.has(trip.to) && !trip.destinations.some(id => sites.has(id))) continue;
+      if (trip.manifest) for (const entry of trip.manifest.entries) held.add(entry.typeId);
+      else for (const item of evidence.items) held.add(item.typeId);
+    }
+  }
+  return allocateSupply(request, evidence, false, held);
+}
+
+function allocateSupply(request: SupplyRequest, evidence: SupplyEvidence, protectAll: boolean, heldTrips: Set<number>): SupplyPlan {
   const plan: SupplyPlan = {
     shopping: [], hauling: [], manufacturing: [], surplus: [], finished: [], coverage: [], issues: [...evidence.issues],
     allocatedISK: null, remainingISK: null,
@@ -541,19 +657,22 @@ function allocateSupply(request: SupplyRequest, evidence: SupplyEvidence, protec
       typeIds: [typeId], policy: 'buy', unit: 'units', factory: '0', reserve: '0',
       demand: 0, upcoming: 0, reserved: 0, lot: 1,
     };
-    const { policy, demand, upcoming, reserved, lot } = rule;
+    const { policy, demand, upcoming, reserved } = rule;
     const fresh = request.otherOwnedOrdersReviewed && item.ownBid !== null && !!item.marketExpires &&
       Date.parse(item.marketExpires) > Date.parse(evidence.generatedAt);
     const sell = fresh && item.lowestSell ? cents(item.lowestSell) : null;
-    prices.set(typeId, sell);
+    const price = request.pricingBasis === 'buy' ? fresh && item.highestBuy ? cents(item.highestBuy) : null : sell;
+    prices.set(typeId, price);
     const finished = rule.purpose === 'finished';
     const saleHub = rule.purpose ? request.marketStationId : undefined;
-    const factoryTarget = finished ? 0 : target(rule.factory, rule, sell);
-    const reserveTarget = !finished && reserves.length ? target(rule.reserve, rule, sell) : 0;
+    let factoryTarget = finished ? 0 : target(rule.factory, rule, price);
+    let reserveTarget = !finished && reserves.length ? target(rule.reserve, rule, price) : 0;
+    let outsideRange = price !== null && (factoryTarget === null || reserveTarget === null);
     const stock = new Map(item.stock.map(s => [s.locationId, s]));
     if (stock.size !== item.stock.length) throw new RangeError('Duplicate stock location.');
     let incoming: number | null = 0;
     const sites: Site[] = [];
+    const markerSites: number[] = [];
     for (const id of locations) {
       const row = stock.get(id);
       const deliveries = request.deliveryIds.includes(id) ? row?.deliveries : 0;
@@ -561,16 +680,25 @@ function allocateSupply(request: SupplyRequest, evidence: SupplyEvidence, protec
       // freight is counted separately when it is physically available.
       if (id !== saleHub || id === request.factoryId) {
         if (row?.incoming == null || incoming === null) incoming = null;
-        else incoming = units(incoming + units(row.incoming));
+        else {
+          incoming += units(row.incoming);
+          if (incoming > 1e12) { outsideRange = true; incoming = null; }
+        }
       }
       if (row?.available == null || deliveries == null) continue;
-      const physical = units(units(row.available) + units(deliveries));
+      const physical = units(row.available) + units(deliveries);
+      if (physical > 1e12) { outsideRange = true; continue; }
       const held = id === request.factoryId ? reserved : 0;
       if (held > physical) {
         plan.issues.push(name + ' has more reserved units than factory stock.');
         continue;
       }
-      const free = physical - held;
+      // Check the complete site total before consuming or reserving units.
+      // A single unit left over by allocation is never a marker. Dedicated
+      // freight and products made solely for sale are separate from materials.
+      const marker = request.singleUnitMarker && !finished && physical === 1;
+      if (marker) markerSites.push(id);
+      const free = marker ? 0 : physical - held;
       sites.push({ id, free, deliveries: Math.min(free, deliveries), keep: reserves.includes(id) ? reserveTarget ?? 0 : 0 });
     }
     const freight = assignedFreight(request, item);
@@ -578,6 +706,7 @@ function allocateSupply(request: SupplyRequest, evidence: SupplyEvidence, protec
     const needs = inputs.get(typeId)!;
     const coverage: SupplyCoverage = {
       typeId, name, policy, demand, upcoming, reserved, ingredients: sum(needs),
+      ...(markerSites.length ? { markerSites } : {}),
       factoryTarget, reserveTarget, factoryAvailable: sites.find(s => s.id === request.factoryId)?.free ?? null, factoryShort: null,
       reserves: reserves.map(locationId => ({
         locationId, available: sites.find(s => s.id === locationId)?.free ?? null, short: null,
@@ -585,51 +714,180 @@ function allocateSupply(request: SupplyRequest, evidence: SupplyEvidence, protec
       pendingBuy, incoming, shortage: null,
     };
     plan.coverage.push(coverage);
+    // Validate raw counts individually. An unsupported combination is a
+    // hold on this material, not a malformed request for every other type.
+    const planned = coverage.ingredients + units(demand) + units(upcoming);
+    const manual = !finished && rule.factoryMax !== undefined;
+    const amount = manual ? rule.factoryMax : !rule.purpose ? request.surplus?.thresholdISK : undefined;
+    let max: number | null = null;
+    let unknownLimit = false;
+    if (amount !== undefined) {
+      const unit = manual ? rule.factoryMaxUnit! : 'ISK';
+      // Round retained stock up, but never round new supply above a hard ceiling.
+      const value = unit === 'ISK' ? cents(amount) : BigInt(amount);
+      const divisor = unit === 'ISK' ? price : 1n;
+      const keep = !value ? 0 : divisor ? Number(ceilDiv(value, divisor)) : null;
+      coverage.factoryMax = { amount, unit, keep, manual };
+      if (manual) {
+        max = !value ? 0 : divisor ? Number(value / divisor) : null;
+        if (max === null) unknownLimit = true;
+      }
+    }
+    if (heldTrips.has(typeId)) {
+      plan.issues.push(name + ' · Reconcile the pending trip before planning more stock or using capacity at either stop.');
+      if (policy === 'make') deferred.add(typeId);
+      continue;
+    }
+    if (request.forecast && !finished && policy !== 'ignore') {
+      const observed = coverage.forecast = forecastTargets(request.forecast, item.usage, price,
+        coverage.factoryAvailable, planned, max ?? coverage.factoryMax?.keep ?? null,
+        !rule.fixedTargets && !unknownLimit && !outsideRange && !unknownStock && rules.has(typeId) && coverage.factoryMax?.keep !== null,
+        !!reserveTarget || !!rule.reserveBands?.some(b => Number(b.ceiling) > 0));
+      if (observed.applied) {
+        factoryTarget = observed.factory;
+        if (reserveTarget) reserveTarget = observed.reserve;
+      }
+    }
+    if (max !== null && factoryTarget !== null) factoryTarget = Math.min(factoryTarget, max);
+    coverage.factoryTarget = factoryTarget;
+    coverage.reserveTarget = reserveTarget;
+    if (!finished && rule.reorder !== undefined) coverage.reorder = target(rule.reorder, rule, price);
+
+    // Reserve-bound supply is credited at its actual site. It cannot satisfy
+    // a factory shortage as well. A profile band never creates a new stocking
+    // requirement for a factory-only component.
+    let earmarked = 0;
+    for (const reserve of coverage.reserves) {
+      const id = reserve.locationId;
+      const band = rule.reserveBands?.find(b => b.siteId === id) ??
+        (Number(rule.reserve) > 0 ? request.reserveBands?.find(b => b.siteId === id) : undefined);
+      const site = sites.find(s => s.id === id);
+      if (!site) continue;
+      site.keep = reserveTarget ?? 0;
+      if (!band) continue;
+      // Finished products can occupy storage, but never start a refill.
+      const minimum = finished ? 0 : target(band.minimum, band, price);
+      const ceiling = target(band.ceiling, band, price, true);
+      const row = stock.get(id)!;
+      const orders = row.pendingBuy === undefined ? (pendingBuy === 0 ? 0 : null) : row.pendingBuy;
+      if (minimum === null || ceiling === null || orders === null || row.incoming === null) {
+        if (price && (minimum === null || ceiling === null)) outsideRange = true;
+        unknownLimit = true;
+        continue;
+      }
+      const pending = orders + row.incoming;
+      if (pending > 1e12) { outsideRange = true; continue; }
+      // A separate sale hub is excluded from factory supply at the reader.
+      // Its arrivals still use local space. Do not debit them a second time.
+      if (id !== saleHub) earmarked += pending;
+      const occupied = site.free + (markerSites.includes(id) ? 1 : 0);
+      const room = Math.max(0, ceiling - occupied - pending);
+      site.keep = ceiling;
+      reserve.band = { minimum, ceiling, pending, room, triggered: false };
+      if (occupied + pending > ceiling || minimum > ceiling)
+        plan.issues.push(name + ' · Check storage capacity at ' + id + '. Stock, incoming supply or the minimum exceeds the ceiling.');
+    }
     if (policy === 'ignore') {
       if (coverage.ingredients) plan.issues.push(name + ' is an ignored ingredient. Verify its supply manually.');
+      continue;
+    }
+    if (outsideRange || (price && coverage.reorder === null) || planned > 1e12 || earmarked > 1e12 ||
+        (freight && freight.reduce((n, row) => n + row.quantity, 0) > 1e12)) {
+      plan.issues.push(name + ' · Combined stock, needs or limits exceed the planning range of one trillion units. Check quantities and prices.');
+      if (policy === 'make') deferred.add(typeId);
       continue;
     }
     if (unknownStock) plan.issues.push('Selected stock is incomplete for ' + name + '. Allocation held.');
     if (!freight) plan.issues.push('Confirm the freight divisions and quantities for ' + name + '.');
     if (factoryTarget === null || reserveTarget === null)
-      plan.issues.push('A fresh lowest sell is required for the ISK target for ' + name + '.');
+      plan.issues.push('A fresh ' + (request.pricingBasis === 'buy' ? 'highest buy' : 'lowest sell') + ' is required for the ISK target for ' + name + '.');
+    if (unknownLimit || coverage.reorder === null) {
+      plan.issues.push(name + ' · Verify current planning prices and incoming supply before applying inventory limits.');
+      if (policy === 'make') deferred.add(typeId);
+      continue;
+    }
     if (incoming === null || pendingBuy === null)
       plan.issues.push('Pending orders or job output incomplete for ' + name + '. Net shortage unknown.');
     if (policy === 'make' && (unknownStock || factoryTarget === null || reserveTarget === null ||
         incoming === null || pendingBuy === null)) deferred.add(typeId);
     if (unknownStock || !freight || factoryTarget === null || reserveTarget === null) continue;
-    needs[0] = units(needs[0] + demand);
-    needs[1] = units(needs[1] + upcoming);
-    const factoryPercent = coveragePercent(sites[0].free, sum(needs), factoryTarget);
-    needs[2] = units(needs[2] + factoryTarget);
-    let transferLimit: number | null = null;
-    if (request.surplus && !rule.purpose) {
+    const factoryPercent = coveragePercent(sites[0].free, planned, factoryTarget);
+    const balance = sites[0].free - planned;
+    const paused = coverage.reorder !== undefined && balance >= coverage.reorder;
+    let refill = paused ? Math.min(balance, factoryTarget) : factoryTarget;
+    let factoryPending = 0;
+    if (manual && max !== null) {
+      const factoryStock = stock.get(request.factoryId)!;
+      if (pendingBuy === null || incoming === null || factoryStock.pendingBuy === null) continue;
+      factoryPending = (factoryStock.pendingBuy ?? 0) + (factoryStock.incoming ?? 0);
+      earmarked += factoryPending;
+      refill = Math.min(refill, Math.max(0, max - Number(markerSites.includes(request.factoryId))));
+      sites[0].room = Math.max(0, max + planned - sites[0].free - factoryPending - Number(markerSites.includes(request.factoryId)));
+    }
+    if (planned + refill > 1e12 || earmarked > 1e12 ||
+        (incoming !== null && pendingBuy !== null && incoming + pendingBuy > 1e12)) {
+      plan.issues.push(name + ' · Combined factory needs or arrivals exceed the planning range of one trillion units.');
+      if (policy === 'make') deferred.add(typeId);
+      continue;
+    }
+    needs[0] += demand;
+    needs[1] += upcoming;
+    needs[2] += refill;
+    if (factoryPending) {
+      let credit = factoryPending;
+      for (const [i, need] of needs.entries()) {
+        const applied = Math.min(credit, need);
+        needs[i] -= applied;
+        credit -= applied;
+      }
+    }
+    let transferLimit: number | null = rule.surplusRoute === 'hold' ? 0 : null;
+    if (coverage.factoryMax) {
       // Protect the upper band before the regular replenishment pass too.
       // Otherwise a reserve minimum could consume the factory's working stock.
       const onHand = stock.get(request.factoryId)!.available!;
-      transferLimit = sell && explicitPolicy(request, typeId) && !deferred.has(typeId) &&
+      transferLimit = coverage.factoryMax.keep !== null && rule.surplusRoute !== 'hold' &&
+        explicitPolicy(request, typeId) && !deferred.has(typeId) &&
         (policy !== 'buy' || reserves.length === 1) && incoming !== null && pendingBuy !== null
-        ? excess(onHand, sell, cents(request.surplus.thresholdISK), coverage) : 0;
+        ? excess(onHand, coverage) : 0;
     }
-    const factoryShort = allocatePhysical(item, sites, needs, coverage, factoryPercent, freight, transferLimit, plan, saleHub);
+    const factoryShort = allocatePhysical(item, sites, needs, coverage, factoryPercent, freight, transferLimit, plan,
+      request.priorityBands, saleHub);
     if (incoming === null || pendingBuy === null) continue;
     // Pending supply reduces procurement only. Installed job inputs are
     // already absent from stock and never become new demand.
-    let pending = units(incoming + units(pendingBuy));
+    let pending = units(incoming + units(pendingBuy) - earmarked);
     const factoryGap = Math.max(0, factoryShort - pending);
     for (const [tier, quantity] of needs.entries()) {
       const used = Math.min(pending, quantity);
       needs[tier] -= used;
       pending -= used;
     }
+    if (needs.reduce((n, count) => n + count, 0) > 1e12) {
+      plan.issues.push(name + ' · Combined refill needs exceed the planning range of one trillion units. Reduce the stock targets.');
+      if (policy === 'make') deferred.add(typeId);
+      continue;
+    }
     const shortage = coverage.shortage = sum(needs);
     if (!shortage) continue;
     const priority = priorityOf(needs);
+    // Round at the destination of the last needed unit. An unrelated
+    // reserve cannot limit a factory order. A triggered band already
+    // requests all of its remaining room, including the last partial lot.
+    const lastReserve = shortage > factoryGap ? coverage.reserves.findLast(r => r.short) : undefined;
+    const spare = lastReserve ? (lastReserve.band ? 0 : Infinity)
+      : max === null ? Infinity : Math.max(0, max - refill - Number(markerSites.includes(request.factoryId)));
     if (policy === 'buy') {
       const { bid, reason } = bidFor(request, item, sell);
-      const quantity = units(Math.ceil(shortage / units(lot)) * lot);
+      const lot = rule.lotISK ? (price ? Number(cents(rule.lotISK) / price) : 0) : rule.lot;
+      if (!lot || lot > 1e12) {
+        plan.issues.push(name + ' · Check the planning price and ISK purchase lot. A lot must fit at least one whole unit.');
+        continue;
+      }
+      const rounded = Math.ceil(shortage / units(lot)) * lot;
+      const quantity = rounded - shortage > spare || rounded > 1e12 ? shortage : units(rounded);
       const factoryLots = Math.ceil(factoryGap / lot);
-      const reserveLots = quantity / lot - factoryLots;
+      const reserveLots = Math.ceil(quantity / lot) - factoryLots;
       const urgency = factoryLots ? 'Critical' : replenishUrgency(factoryPercent);
       purchases.push({ needs, factoryGap, bid, line: {
         typeId, name, priority, shortage, quantity, lot, reason,
@@ -646,17 +904,36 @@ function allocateSupply(request: SupplyRequest, evidence: SupplyEvidence, protec
       plan.issues.push('Manufacturing recipe unavailable for ' + name + '.');
       continue;
     }
-    const runs = units(Math.ceil(shortage / recipe.output));
+    const rounded = Math.ceil(shortage / recipe.output);
+    const runs = units(rounded * recipe.output > Math.min(1e12, shortage + spare) ? rounded - 1 : rounded);
+    if (runs * recipe.output < shortage)
+      plan.issues.push(name + ' · The last full run would exceed the stock limit. Check available capacity.');
+    if (!runs) continue;
+    // Check the entire recipe before exposing the build or crediting any
+    // of its inputs. Multiple parents can already have claimed a component.
+    const tooLarge = recipe.inputs.some(input => {
+      const claimed = sum(inputs.get(input.typeId) ?? []);
+      return BigInt(runs) * BigInt(units(input.quantity)) > BigInt(1e12 - claimed);
+    });
+    if (tooLarge) {
+      deferred.add(typeId);
+      plan.issues.push(name + ' · Recipe inputs exceed the planning range of one trillion units. Reduce the planned batch.');
+      continue;
+    }
     const { blueprint, copyRuns } = item;
+    const limitedCopy = blueprint === 'copy' && copyRuns !== null && evidence.sources.some(source =>
+      source.label === request.inventory + ' blueprint matches' && source.status === 'fresh');
     const missing = recipe.inputs.some(input => !items.has(input.typeId));
     const hold = missing ? 'Ingredient evidence unavailable.'
       : blueprint === 'unknown' ? 'Blueprint access unknown.'
       : blueprint === 'missing' ? 'Blueprint missing.'
+      : limitedCopy && copyRuns < runs ? 'Only ' + copyRuns + ' copy runs verified. Confirm more runs before building.'
       : blueprint === 'copy' && (copyRuns === null || copyRuns < runs) ? 'Insufficient or unknown copy runs.' : '';
-    const reason = hold || 'Base recipe quantities. Verify efficiency and facility access.';
+    const reason = hold || (limitedCopy ? 'At least ' + copyRuns + ' copy runs verified. ' : '') +
+      'Base recipe quantities. Verify efficiency and facility access.';
     plan.manufacturing.push({
       typeId, name, priority, shortage, blueprintTypeId: recipe.blueprintTypeId, blueprint, copyRuns,
-      factoryPercent, urgency: factoryGap ? factoryUrgency(factoryPercent) : 'Low',
+      factoryPercent, urgency: factoryGap ? factoryUrgency(factoryPercent, request.priorityBands) : 'Low',
       runs, output: units(runs * recipe.output), incoming, reason,
       inputs: recipe.inputs.map(input => ({
         typeId: input.typeId, name: items.get(input.typeId)?.name ?? 'Type ' + input.typeId,
@@ -673,7 +950,7 @@ function allocateSupply(request: SupplyRequest, evidence: SupplyEvidence, protec
     let cumulative = 0, previousRuns = 0;
     for (const [tier, quantity] of needs.entries()) {
       cumulative += quantity;
-      const throughTier = Math.ceil(cumulative / recipe.output);
+      const throughTier = Math.min(runs, Math.ceil(cumulative / recipe.output));
       for (const input of recipe.inputs) {
         const child = inputs.get(input.typeId)!;
         child[tier] = units(child[tier] + (throughTier - previousRuns) * input.quantity);
@@ -684,12 +961,14 @@ function allocateSupply(request: SupplyRequest, evidence: SupplyEvidence, protec
   // An absent recipe has no dependency edges. If that uncertainty arrived
   // after a factory transfer, recompute the affected balances and demand
   // once with factory stock protected from the start.
-  if (request.surplus && !protectAll && deferred.all() &&
+  if ((request.surplus || request.rules.some(r => r.factoryMax !== undefined)) && !protectAll && deferred.all() &&
       plan.hauling.some(h => h.from === request.factoryId && !h.division))
-    return allocateSupply(request, evidence, true);
+    return allocateSupply(request, evidence, true, heldTrips);
   fundOrders(request, evidence.walletISK, purchases, plan);
   allocateSurplus(request, plan, items, prices, deferred, rules);
   allocateFinished(request, plan, items, rules, deferred);
+  deferSmallTransfers(request, plan, prices, rules);
+  plan.surplus.sort(rankSurplus);
   for (const line of plan.hauling) measureHaul(line, items.get(line.typeId)!, request.capacityM3, plan);
   plan.shopping.sort(rank);
   plan.hauling.sort((a, b) => rank(a, b) || a.from - b.from || a.to - b.to || a.typeId - b.typeId);

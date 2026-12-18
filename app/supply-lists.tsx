@@ -7,9 +7,20 @@ import { keyOf, money, quantity, siteName, sourceOf, unitCount, volume } from '.
 import { DispatchHome, Outboxes, type Destination } from './supply-dispatch';
 import { sortHauls, type HaulSort, type HaulColumn } from './lib/supply-sort';
 import { supplyLegs } from './lib/supply-planner';
-import type { SupplyHaul, SupplyLeg, SupplyPlan, SupplyResult, SupplyUrgency } from './lib/supply-types';
+import type { SupplyCoverage, SupplyHaul, SupplyLeg, SupplyPlan, SupplyResult, SupplyUrgency } from './lib/supply-types';
 
-type Props = { result: SupplyResult; plan: SupplyPlan; original: SupplyPlan; expires: number; transit: Transit };
+// Zero is the read-only deadline while the parent verifies a replacement.
+type Actions = { expires: number; canAct?: () => boolean };
+type Props = Actions & { result: SupplyResult; plan: SupplyPlan; original: SupplyPlan; transit: Transit };
+export type StockObservations = {
+  scope: string;
+  retain: number;
+  history: { snapshot: number; time: number; counts: Map<number, number> }[];
+};
+type ObservationControls = {
+  observations?: StockObservations;
+  onObservations: (next: StockObservations) => void;
+};
 const lists = ['Start here', 'Outboxes', 'Hauling', 'Shopping', 'Surplus', 'Manufacturing'] as const;
 export type SupplyList = typeof lists[number];
 const levels: SupplyUrgency[] = ['Critical', 'High', 'Medium', 'Low'];
@@ -30,23 +41,31 @@ function Dot({ level }: { level: SupplyHaul['urgency'] }) {
   return <strong className="sm-dot" data-level={level}>{level}</strong>;
 }
 
-function Legend({ list }: { list: keyof typeof descriptions }) {
+function Legend({ list, bands }: { list: keyof typeof descriptions; bands?: SupplyResult['selection']['priorityBands'] }) {
+  const labels = bands && list !== 'Shopping' ? [
+    'Under ' + bands.critical + '%', bands.critical + '% to <' + bands.high + '%',
+    bands.high + '% to <' + bands.medium + '%',
+    bands.medium + (list === 'Hauling' ? '% to <100% or outbound sales' : '%+ or reserves only'),
+  ] : descriptions[list];
   return <div className="sm-legend">
-    {levels.map((level, i) => <span key={level}><Dot level={level}/> {descriptions[list][i]}</span>)}
+    {levels.map((level, i) => <span key={level}><Dot level={level}/> {labels[i]}</span>)}
     {list === 'Hauling' && <>
-      <span><Dot level="Storage replenishment"/> Reserve only, when space permits</span>
+      <span><Dot level="Storage replenishment"/> Take if passing, when space permits</span>
+      <span>Consider a dedicated trip for Critical or High factory needs.</span>
       <span>✓ Stocked at 100%+ · no factory delivery</span>
     </>}
   </div>;
 }
 
-type CopyProps = { item: string; value: string | number | null; label: string; expires: number };
+type CopyProps = Actions & { item: string; value: string | number | null; label: string };
+// The open view can cross its deadline between render and a user action.
+const expiredAtClick = (expires: number) => Date.now() >= expires;
 function Copy(props: CopyProps) {
   // Keep the outcome, including a delayed clipboard response, with the
   // specific value the pilot copied.
-  return <CopyButton key={JSON.stringify([props.label, props.item, props.value])} {...props}/>;
+  return <CopyButton key={JSON.stringify([props.label, props.item, props.value, props.expires === 0])} {...props}/>;
 }
-function CopyButton({ value, label, item, expires }: CopyProps) {
+function CopyButton({ value, label, item, expires, canAct }: CopyProps) {
   const [status, setStatus] = useState('');
   const attempt = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -55,13 +74,13 @@ function CopyButton({ value, label, item, expires }: CopyProps) {
     if (timer.current !== null) clearTimeout(timer.current);
   }, []);
   async function copy() {
-    if (Date.now() >= expires || value === null || value === 0) return;
+    if (expiredAtClick(expires) || canAct?.() === false || value === null || value === 0) return;
     const current = ++attempt.current;
     if (timer.current !== null) clearTimeout(timer.current);
     setStatus('');
     try {
       await navigator.clipboard.writeText(String(value));
-      if (attempt.current !== current || Date.now() >= expires) return;
+      if (attempt.current !== current || expiredAtClick(expires) || canAct?.() === false) return;
       setStatus('Copied');
       timer.current = setTimeout(() => {
         if (attempt.current === current) setStatus('');
@@ -73,7 +92,7 @@ function CopyButton({ value, label, item, expires }: CopyProps) {
   const title = 'Copy ' + label + ' · ' + item;
   const action = label === 'loading list' ? 'Copy loading list' : title;
   return <button title={title} aria-live="polite" aria-label={status ? action + ' · ' + status : action}
-    disabled={value === null || value === 0} onClick={copy}>{status || 'Copy ' + label}</button>;
+    disabled={expires === 0 || value === null || value === 0} onClick={copy}>{status || 'Copy ' + label}</button>;
 }
 
 const numericColumns = [
@@ -87,7 +106,7 @@ const columns: { key: HaulColumn; label: string }[] = [
 const priorityOrder: HaulSort = { column: 'priority', descending: false };
 type Ordering = { sort: HaulSort; setSort: (s: HaulSort) => void };
 
-function PickupTable({ leg, result, expires, lines, sort, setSort }: Pick<Props, 'result' | 'expires'> & Ordering & {
+function PickupTable({ leg, result, expires, canAct, lines, sort, setSort }: Pick<Props, 'result'> & Actions & Ordering & {
   leg: SupplyLeg;
   lines?: ReturnType<typeof packLeg>['lines'];
 }) {
@@ -148,9 +167,9 @@ function PickupTable({ leg, result, expires, lines, sort, setSort }: Pick<Props,
               {!lines && !selection.cargoLimitISK && <p>{row.trips === null ? 'Trips unknown' : quantity(row.trips) + ' trips alone at ' +
                 volume(selection.capacityM3) + ' estimated capacity'}</p>}
               <div className="sm-actions">
-                <Copy value={row.name} label="name" item={row.name} expires={expires}/>
-                <Copy value={units} label={lines ? 'quantity' : 'available quantity'} item={row.name} expires={expires}/>
-                <Copy value={entry.price} label="market low" item={row.name} expires={expires}/>
+                <Copy value={row.name} label="name" item={row.name} expires={expires} canAct={canAct}/>
+                <Copy value={units} label={lines ? 'quantity' : 'available quantity'} item={row.name} expires={expires} canAct={canAct}/>
+                <Copy value={entry.price} label="market low" item={row.name} expires={expires} canAct={canAct}/>
               </div>
             </details>
           </th>
@@ -168,7 +187,7 @@ function PickupTable({ leg, result, expires, lines, sort, setSort }: Pick<Props,
   </section>;
 }
 
-function Packing({ leg, result, expires, nav, sort, setSort, transit }: Pick<Props, 'result' | 'expires' | 'transit'> & Ordering & { leg: SupplyLeg; nav: Navigation }) {
+function Packing({ leg, result, expires, canAct, nav, sort, setSort, transit }: Pick<Props, 'result' | 'transit'> & Actions & Ordering & { leg: SupplyLeg; nav: Navigation }) {
   const limitISK = result.selection.cargoLimitISK;
   const match = leg.from === nav.dock;
   // A refresh alone cannot show whether incoming freight was unloaded.
@@ -183,7 +202,7 @@ function Packing({ leg, result, expires, nav, sort, setSort, transit }: Pick<Pro
   const free = manual ?? ((automatic || accepted) ? offered ?? '' : '');
   const aboardISK = reported ?? estimate?.aboardISK ?? '';
   const valid = validFreeSpace(free) && (!limitISK || validCargoValue(aboardISK));
-  const ready = ((manual === null && reported === null) || calculated) && valid;
+  const ready = expires !== 0 && ((manual === null && reported === null) || calculated) && valid;
   const load = useMemo(() => ready ?
     packLeg(leg, result.evidence.items, free, limitISK ? { limitISK, aboardISK } : undefined) : null,
   [ready, leg, result.evidence.items, free, limitISK, aboardISK]);
@@ -193,10 +212,10 @@ function Packing({ leg, result, expires, nav, sort, setSort, transit }: Pick<Pro
   const oldest = result.evidence.items.flatMap(item => item.sellAsOf ? [item.sellAsOf] : []).sort()[0];
   const age = observed?.asOf ? Math.max(0, Math.round((Date.parse(result.evidence.generatedAt) - Date.parse(observed.asOf)) / 1000)) : null;
   function calculate() {
-    if (valid && Date.now() < expires) setCalculated(true);
+    if (valid && !expiredAtClick(expires) && canAct?.() !== false) setCalculated(true);
   }
   function reportLoad() {
-    if (load?.clipboard) reportDeparture(transit, expires, leg, limitISK, load);
+    if (load?.clipboard && canAct?.() !== false) reportDeparture(transit, expires, leg, limitISK, load);
   }
   return <section className="sm-packing" aria-label="Load planner">
     {estimate && offered !== null ? <>
@@ -205,8 +224,8 @@ function Packing({ leg, result, expires, nav, sort, setSort, transit }: Pick<Pro
         <strong>{offered} m³ available</strong>
       </div>
       <p>{estimate.capacityM3} m³ capacity − {estimate.usedM3} m³ aboard · {estimate.reason}</p>
-      {(manual !== null || !automatic && !accepted) && <button onClick={() => {
-        if (Date.now() < expires) { setAccepted(true); setManual(null); setCalculated(false); }
+      {(manual !== null || !automatic && !accepted) && <button disabled={expires === 0} onClick={() => {
+        if (!expiredAtClick(expires) && canAct?.() !== false) { setAccepted(true); setManual(null); setCalculated(false); }
       }}>Use estimate</button>}
     </> : <p>{reportedHere ? 'A trip was reported here. Check the next ship’s actual space and cargo before adding another pickup.' :
       !match ? 'This pickup differs from the verified dock. Check space at departure.' :
@@ -222,15 +241,15 @@ function Packing({ leg, result, expires, nav, sort, setSort, transit }: Pick<Pro
           'Value unknown. Confirm the full value already aboard, including unpriced items. Enter 0 only for an empty ship.'}</p>
     </div>}
     <div className="sm-actions">
-      <label>Free cargo space (m³)<input autoComplete="off" inputMode="decimal" value={free} placeholder="Enter from EVE"
+      <label>Free cargo space (m³)<input disabled={expires === 0} autoComplete="off" inputMode="decimal" value={free} placeholder="Enter from EVE"
         maxLength={26} aria-invalid={!!free && !validFreeSpace(free)}
         onChange={event => { setManual(event.target.value); setCalculated(false); }}
         onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); calculate(); } }}/></label>
-      {limitISK && <label>Value already aboard (ISK)<input autoComplete="off" inputMode="decimal" maxLength={16}
+      {limitISK && <label>Value already aboard (ISK)<input disabled={expires === 0} autoComplete="off" inputMode="decimal" maxLength={16}
         value={aboardISK} placeholder="Confirm total" aria-invalid={!!aboardISK && !validCargoValue(aboardISK)}
         onChange={event => { setReported(event.target.value); setCalculated(false); }}
         onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); calculate(); } }}/></label>}
-      <button className="sm-primary" onClick={calculate} disabled={!valid}>Calculate load</button>
+      <button className="sm-primary" onClick={calculate} disabled={expires === 0 || !valid}>Calculate load</button>
     </div>
     {limitISK && !!aboardISK && !validCargoValue(aboardISK) && <p role="alert">Use 0 to one trillion ISK with up to two decimals.</p>}
     {!!free && !validFreeSpace(free) ? <p role="alert">Use a nonnegative amount up to one trillion with at most 12 decimal places.</p> :
@@ -238,7 +257,7 @@ function Packing({ leg, result, expires, nav, sort, setSort, transit }: Pick<Pro
     {load && <div className="sm-packed" aria-live="polite">
       <div className="sm-bar">
         <b>Load now · {load.used} m³ used · {load.free} m³ free</b>
-        {load.clipboard && <Copy key={load.clipboard} label="loading list" item={dock(leg.to)} value={load.clipboard} expires={expires}/>}
+        {load.clipboard && <Copy key={load.clipboard} label="loading list" item={dock(leg.to)} value={load.clipboard} expires={expires} canAct={canAct}/>}
       </div>
       {load.budget && <p><b>{money(load.budget.loadISK)} to load · {money(load.budget.remainingISK)} remaining</b>
         {' · '}{money(aboardISK)} already aboard{load.budget.overLimit && ' · Already over limit. No additional cargo.'}</p>}
@@ -246,7 +265,7 @@ function Packing({ leg, result, expires, nav, sort, setSort, transit }: Pick<Pro
         : <p>{later.some(line => line.valueLimited) ? 'The next whole unit exceeds the remaining ISK limit.'
           : later.some(line => line.unpriced || line.volume === null) ? 'Check missing prices or unit volumes before loading.'
           : 'No confirmed whole unit fits this space.'}</p>}
-      <PickupTable result={result} leg={leg} lines={load.lines} expires={expires} sort={sort} setSort={setSort}/>
+      <PickupTable canAct={canAct} result={result} leg={leg} lines={load.lines} expires={expires} sort={sort} setSort={setSort}/>
       {!!load.clipboard && <details><summary>Plain text loading list</summary><pre>{load.clipboard}</pre></details>}
       {!!load.clipboard && <div className="sm-actions">
         <button onClick={reportLoad}>Report this load departed</button>
@@ -274,7 +293,7 @@ function Hauls(props: Props & { route?: Destination }) {
   return <Routes key={[props.route?.from, props.route?.to].join('/')} {...props} nav={nav}/>;
 }
 
-function Routes({ result, plan, original, transit, expires, nav, route }: Props & { nav: Navigation; route?: Destination }) {
+function Routes({ result, plan, original, transit, expires, canAct, nav, route }: Props & { nav: Navigation; route?: Destination }) {
   const { selection: s, evidence } = result;
   const [sort, setSort] = useState<HaulSort>(priorityOrder);
   const [override, setPickup] = useState<number | null | undefined>(route?.from);
@@ -334,7 +353,7 @@ function Routes({ result, plan, original, transit, expires, nav, route }: Props 
     {nav.dock && nav.ship && evidence.navigation?.hold?.basis === 'unknown' && <p className="sm-caption">
       {evidence.navigation.hold.reason}{evidence.navigation.hold.asOf && ' · Assets observed ' + date(evidence.navigation.hold.asOf)}
     </p>}
-    {leg && !!leg.available.length && <Packing sort={sort} setSort={setSort} nav={nav} transit={transit}
+    {leg && !!leg.available.length && <Packing canAct={canAct} sort={sort} setSort={setSort} nav={nav} transit={transit}
       key={[leg.from, leg.to, direct, transit.reports.length, nav.dock, nav.ship, evidence.generatedAt].join('/')} leg={leg} result={result} expires={validUntil}/>}
     {pickup && !leg && (next === null ? <p>No pickup confirmed at this site. Choose another origin to plan ahead.</p> :
       <p role="status">{dock(pickup)} → {dock(next)} is no longer available. Select another route before loading.</p>)}
@@ -345,10 +364,12 @@ function Routes({ result, plan, original, transit, expires, nav, route }: Props 
     {leg && <article key={leg.from + '/' + leg.to}>
       <div className="sm-bar"><b>{dock(leg.from)} → {dock(leg.to)}</b><strong>Pickup total · {volume(leg.volumeM3)}</strong></div>
       {!leg.available.length && <p>No pickup confirmed in this direction.</p>}
-      <PickupTable result={result} leg={leg} expires={validUntil} sort={sort} setSort={setSort}/>
+      <PickupTable canAct={canAct} result={result} leg={leg} expires={validUntil} sort={sort} setSort={setSort}/>
       {reference && !!reference.available.length && <RouteReference leg={reference} result={result}/>}
       {!transit.reports.some(r => !r.manifest && r.from === leg.from && r.to === leg.to) &&
-        <MissingManifest key={leg.from + '/' + leg.to} leg={leg} result={result} transit={transit} expires={validUntil}/>}
+        <fieldset disabled={validUntil === 0}>
+          <MissingManifest key={leg.from + '/' + leg.to} leg={leg} result={result} transit={transit} expires={validUntil}/>
+        </fieldset>}
       {leg.trips !== null && leg.spareM3 !== null && !s.cargoLimitISK && <details><summary>Estimated trips at profile capacity</summary>
         <p>{quantity(leg.trips)} {leg.trips === 1 ? 'trip' : 'trips'} starting each load with {volume(s.capacityM3)} free.
           The last load leaves {volume(leg.spareM3)}.
@@ -379,18 +400,25 @@ function Routes({ result, plan, original, transit, expires, nav, route }: Props 
   </section>;
 }
 
-function Surplus({ result: { evidence, selection }, plan, expires, target }: Props & { target?: number }) {
+function upperLimit(limit: SupplyCoverage['factoryMax']) {
+  if (!limit) return null;
+  return <p>Factory upper limit · {limit.unit === 'units' ? unitCount(Number(limit.amount)) : money(limit.amount)}
+    {limit.manual ? ' · Material override' : ' · Profile default'} · Retain {quantity(limit.keep)} units before commitments</p>;
+}
+
+function Surplus({ result: { evidence, selection }, plan, expires, canAct, target }: Props & { target?: number }) {
   const config = selection.surplus;
   if (!config) return <p>Enable Surplus in Edit setup to check the upper limit and local listings.</p>;
   const site = config.saleStationId ?? selection.factoryId;
   return <section aria-label="Surplus">
-    <p>Above {money(config.thresholdISK)} per type · actionable first, then highest factory value.</p>
+    <p>Default limit {money(config.thresholdISK)} per type · actionable first, then highest factory value.</p>
     {!plan.surplus.length && <p>No confirmed excess above the upper limit.</p>}
     {plan.surplus.map(row => {
       const item = evidence.items.find(m => m.typeId === row.typeId)!;
       const sale = row.action === 'Sell locally', storage = row.action === 'Haul to storage';
       return <article key={row.typeId} tabIndex={-1} data-selected={target === row.typeId} id={'dispatch-Surplus-' + row.typeId}>
         <div className="sm-bar"><b>{row.name}</b>{storage ? <Dot level="Storage replenishment"/> : <strong>{row.action}</strong>}</div>
+        {upperLimit(plan.coverage.find(c => c.typeId === row.typeId)?.factoryMax)}
         {sale && <p>{site === selection.factoryId ? 'List at factory ' : 'Move to local station and list at '}{site}
           {' · '}{quantity(row.quantity)} × {money(item.localSellISK ?? null)} · Gross {money(row.grossISK)}</p>}
         {storage && <p>Move {quantity(row.quantity)} from factory {selection.factoryId} to storage {row.storageId}.</p>}
@@ -398,26 +426,27 @@ function Surplus({ result: { evidence, selection }, plan, expires, target }: Pro
           {selection.stagingId && ' via ' + selection.stagingId} to market {selection.marketStationId}.</p>}
         <p>{row.reason}</p>
         <div className="sm-actions">
-          <Copy value={row.name} label="name" item={row.name} expires={expires}/>
-          {sale && <Copy value={item.localSellISK ?? null} label="price" item={row.name} expires={expires}/>}
-          {!!row.quantity && <Copy value={row.quantity} label="quantity" item={row.name} expires={expires}/>}
+          <Copy value={row.name} label="name" item={row.name} expires={expires} canAct={canAct}/>
+          {sale && <Copy value={item.localSellISK ?? null} label="price" item={row.name} expires={expires} canAct={canAct}/>}
+          {!!row.quantity && <Copy value={row.quantity} label="quantity" item={row.name} expires={expires} canAct={canAct}/>}
         </div>
         <details><summary>Factory value {money(row.valueISK)} · Protected {quantity(row.protectedUnits)}</summary>
-          <p>Working stock {quantity(row.onHand)} × {money(item.lowestSell)} at market station {selection.marketStationId}</p>
+          <p>Working stock {quantity(row.onHand)} × {money(selection.pricingBasis === 'buy' ? item.highestBuy : item.lowestSell)}
+            {' · '}{selection.pricingBasis === 'buy' ? 'Highest buy' : 'Lowest sell'} at market station {selection.marketStationId}</p>
           <p>Available surplus {quantity(row.available)} · Held for reassessment {quantity(row.remaining)}</p>
           {item.recipe && <p>Own sell order in system {config.factorySystemId} · {item.ownLocalSell == null ? 'Unknown' : item.ownLocalSell ? 'Already listed' : 'None found'}</p>}
         </details>
       </article>;
     })}
     <details><summary>How surplus is calculated</summary>
-      <p>Keep the larger of the working target and the upper limit rounded up to whole units at the lowest competing hub sell.
+      <p>Keep the larger of the working target and the upper limit rounded up to whole units at the selected planning price.
         Add commitments once. Exclude storage, staged cargo, deliveries, jobs and transit. A new local order rounds down
         at the selected local price under the {money(config.orderCapISK)} gross cap.</p>
     </details>
   </section>;
 }
 
-function Products({ result, plan, expires }: Props) {
+function Products({ result, plan, expires, canAct }: Props) {
   const { selection: s, evidence } = result;
   return <section aria-label="Finished goods for the trade hub">
     <h3>Finished goods for the trade hub · {s.marketStationId}</h3>
@@ -433,9 +462,9 @@ function Products({ result, plan, expires }: Props) {
           {s.stagingId && h.from === s.factoryId ? ' · Direct or via ' + siteName(s, s.stagingId) : ''} → {siteName(s, s.marketStationId)}</p>)}
         <p>Hub sell {money(item.lowestSell)} · Own listed units {quantity(product?.hubListed ?? null)} · Pending output {quantity(product?.pending ?? null)}</p>
         <div className="sm-actions">
-          <Copy value={row.name} label="name" item={row.name} expires={expires}/>
-          <Copy value={item.lowestSell} label="hub price" item={row.name} expires={expires}/>
-          {loads.map(h => <Copy key={keyOf(h)} value={h.quantity} label={'quantity at ' + h.from + (h.division ? ' · division ' + h.division : '')} item={row.name} expires={expires}/>)}
+          <Copy value={row.name} label="name" item={row.name} expires={expires} canAct={canAct}/>
+          <Copy value={item.lowestSell} label="hub price" item={row.name} expires={expires} canAct={canAct}/>
+          {loads.map(h => <Copy key={keyOf(h)} value={h.quantity} label={'quantity at ' + h.from + (h.division ? ' · division ' + h.division : '')} item={row.name} expires={expires} canAct={canAct}/>)}
         </div>
         <details><summary>Evidence & stock by site</summary>
           <p>Delivered output {quantity(product?.delivered ?? null)} · Protected {quantity(row.protectedUnits)} · Active input {product?.activeInput == null ? 'Unknown' : product.activeInput ? 'Yes' : 'No'}</p>
@@ -448,12 +477,79 @@ function Products({ result, plan, expires }: Props) {
   </section>;
 }
 
-function Coverage({ result: { evidence, selection }, plan }: Props) {
+// A manual observation is useful for comparison, never evidence of a sale,
+// transfer or job start. Keep only the selected free totals in this view.
+function Usage({ result: { evidence, selection }, plan, transit, expires, observations, onObservations }: Props & ObservationControls) {
+  const scope = JSON.stringify([evidence.binding, selection]);
+  const { retain, history } = observations?.scope === scope ? observations : { retain: 1, history: [] };
+  const settings = selection.forecast!;
+  const rows = plan.coverage.filter(c => c.forecast);
+  function capture() {
+    if (expiredAtClick(expires) || transit.reports.length || transit.snapshot === history[0]?.snapshot) return;
+    const time = Date.parse(evidence.generatedAt);
+    const counts = new Map<number, number>();
+    for (const c of rows) if (c.factoryAvailable !== null) counts.set(c.typeId, c.factoryAvailable);
+    if (counts.size) onObservations({ scope, retain, history: [{ snapshot: transit.snapshot, time, counts }, ...history].slice(0, retain) });
+  }
   return <details>
+    <summary>Consumption estimates · {settings.windowDays} days · {rows.filter(c => c.forecast?.applied).length} applied</summary>
+    <p>Factory job starts in the selected window, counted once. Coverage uses free stock after planned demand.
+      Inbound supply and unconfirmed trips are excluded from days remaining.</p>
+    <p>Average daily use × (days of cover + {settings.leadDays} days of lead time) plus {settings.safetyPercent}% safety stock.
+      Manual ceilings and site bands take precedence. Check recorded job coverage before relying on an estimate.</p>
+    <div className="sm-actions">
+      <label>Keep observations<select disabled={expires === 0} value={retain} onChange={event => {
+        const n = Number(event.target.value);
+        if ([1, 5, 10].includes(n)) onObservations({ scope, retain: n, history: history.slice(0, n) });
+      }}>{[1, 5, 10].map(n => <option key={n} value={n}>Last {n}</option>)}</select></label>
+      <button onClick={capture} disabled={expires === 0 || !!transit.reports.length || transit.snapshot === history[0]?.snapshot ||
+        !rows.some(c => c.factoryAvailable !== null)}>Record free stock</button>
+      <button disabled={expires === 0 || !history.length} onClick={() => onObservations({ scope, retain, history: [] })}>Clear observations</button>
+    </div>
+    <p>Manual comparisons only. Observations stay in this open plan and clear when you leave it.
+      Stock changes alone do not prove consumption. Reconcile departures before recording.</p>
+    {rows.map(c => {
+      const usage = evidence.items.find(m => m.typeId === c.typeId)?.usage;
+      const f = c.forecast!;
+      return <article key={c.typeId}>
+        <div className="sm-bar"><b>{c.name}</b><strong>{transit.reports.length ? 'Reconcile trips first' : f.remainingDays === null ?
+          'Days remaining unknown' : 'About ' + coverageFormat.format(f.remainingDays) + ' days left'}</strong></div>
+        <p>{quantity(usage?.starts ?? null)} {usage?.starts === 1 ? 'start' : 'starts'} · Estimated use {quantity(usage?.units ?? null)} units · {money(f.valueISK)}
+          {usage?.units != null && ' · ' + coverageFormat.format(usage.units / settings.windowDays) + ' units/day'}</p>
+        <p>Suggested stock · Factory {quantity(f.factory)} · Per stocked reserve {quantity(f.reserve)} · {f.reason}</p>
+        <p>{usage?.reason}</p>
+        {history.map(h => h.counts.has(c.typeId) && <p key={h.snapshot}>Recorded {date(h.time)} · {quantity(h.counts.get(c.typeId)!)} free at factory</p>)}
+      </article>;
+    })}
+  </details>;
+}
+
+function Coverage({ result: { evidence, selection }, plan }: Props) {
+  const deferred = plan.coverage.flatMap(c => (c.deferredTransfers ?? []).map(move => ({ c, move })));
+  const markers = plan.coverage.filter(c => c.markerSites?.length);
+  return <>
+    {!!deferred.length && <details className="sm-warnings">
+      <summary>Deferred reserve transfers · {deferred.length}</summary>
+      <p>These units count toward the destination’s needs but stay at pickup until the transfer qualifies.
+        The uncovered gap excludes these units and precedes orders and jobs.</p>
+      {deferred.map(({ c, move }) => <p key={[c.typeId, move.from, move.to].join('/')}>
+        <b>{c.name}</b> · {siteName(selection, move.from)} → {siteName(selection, move.to)} · {unitCount(move.quantity)}
+        {' · '}{move.valueISK === null ? 'Market price unavailable' : money(move.valueISK)} · Minimum {money(move.minimumISK ?? selection.minimumTransferISK ?? null)}
+        {move.to === selection.factoryId && <> · Factory {quantity(c.factoryAvailable)} free · {quantity(c.factoryShort)} uncovered</>}
+      </p>)}
+    </details>}
+    {!!markers.length && <details>
+      <summary>Effectively out · {markers.length} {markers.length === 1 ? 'material' : 'materials'} with markers</summary>
+      {markers.map(c => <p key={c.typeId}><b>{c.name}</b> · {c.markerSites!.map(id => siteName(selection, id)).join(', ')}
+        {' · '}1 eligible unit physically present per site · Effectively out · 0 available for replenishment</p>)}
+    </details>}
+    <details>
     <summary>Stock, shortages & calculations · {plan.coverage.length} materials</summary>
     <p>Free factory stock excludes held units. Coverage uses free stock after outstanding needs, before transfers, divided by the factory target.
-      A zero target uses outstanding demand instead. ISK targets divide by the lowest competitive station sell and round up to whole units.
-      Factory and reserve gaps include proposed transfers. Net need also credits eligible orders and job output once.</p>
+      A zero target uses outstanding demand instead. ISK targets divide by the
+      {selection.pricingBasis === 'buy' ? ' highest competing buy' : ' lowest competing sell'} at station {selection.marketStationId}.
+      Targets round up. Refill ceilings round down.
+      Factory and reserve gaps include proposed and deferred transfers. Net need also credits eligible orders and job output once.</p>
     <p>Transit and unexplained changes are unknown. This snapshot cannot confirm cargo movements, consumption or days remaining.
       Delivery hangars contain physical items. Open orders and jobs cannot be hauled.</p>
     {plan.coverage.map(c => {
@@ -463,9 +559,15 @@ function Coverage({ result: { evidence, selection }, plan }: Props) {
       return <article key={c.typeId}>
         <div className="sm-bar"><b>{c.name} · {c.policy}</b><strong>Net need {quantity(c.shortage)}</strong></div>
         <p>Factory {selection.factoryId} · {quantity(c.factoryAvailable)} free · {quantity(c.factoryTarget)} target · {quantity(c.factoryShort)} gap</p>
+        {upperLimit(c.factoryMax)}
+        {c.reorder !== undefined && <p>Refill below {quantity(c.reorder)} units after commitments.</p>}
         <p>Production {quantity(c.demand)} · Recipe inputs {quantity(c.ingredients)} · Upcoming {quantity(c.upcoming)} · Held {quantity(c.reserved)}</p>
-        {c.reserves.map(s => <p key={s.locationId}>Reserve {s.locationId} · {quantity(s.available)} free · {quantity(c.reserveTarget)} target · {quantity(s.short)} gap</p>)}
-        <p>Unfilled buys {quantity(c.pendingBuy)} · Job output {quantity(c.incoming)} · Lowest sell {money(item.lowestSell)}
+        {c.reserves.map(s => <p key={s.locationId}>Reserve {s.locationId} · {quantity(s.available)} free · {s.band ?
+          <>{rule?.purpose === 'finished' ? <>Storage ceiling {quantity(s.band.ceiling)} units · No replenishment</> :
+            <>Refill below {quantity(s.band.minimum)} to {quantity(s.band.ceiling)} units · {s.band.triggered ? 'Refill triggered after allocations' : 'No routine refill'}</>}
+            {' · '}{quantity(s.band.pending)} pending · {quantity(s.band.room)} space after transfers</> :
+          <>{quantity(c.reserveTarget)} target</>} · {quantity(s.short)} gap</p>)}
+        <p>Unfilled buys {quantity(c.pendingBuy)} · Job output {quantity(c.incoming)} · Lowest sell {money(item.lowestSell)} · Highest buy {money(item.highestBuy)}
           {item.marketExpires && ' · Quote expires ' + date(item.marketExpires)}</p>
         {rule?.purpose === 'finished' ? <p>Finished goods have no replenishment target. Planned inputs still count.</p>
           : rule?.unit === 'ISK' && <p>ISK goals · {money(rule.factory)} at factory · {money(rule.reserve)} per reserve</p>}
@@ -473,6 +575,7 @@ function Coverage({ result: { evidence, selection }, plan }: Props) {
           <p>Hub orders and jobs are excluded from factory supply. At market station {selection.marketStationId}, only freight assigned to the factory counts.</p>}
         {item.stock.map(s => <div key={s.locationId}>
           <p>{siteName(selection, s.locationId)} · Working stock {quantity(s.available)}
+            {c.markerSites?.includes(s.locationId) && ' · Effectively out · 0 available'}
             {s.working?.map(r => <span key={r.division}> · Division {r.division} × {quantity(r.quantity)}</span>)}
             {' · '}Deliveries {selection.deliveryIds.includes(s.locationId) ? quantity(s.deliveries) : 'excluded'} · Incoming jobs {quantity(s.incoming)}</p>
           {s.freight?.map(r => {
@@ -483,11 +586,11 @@ function Coverage({ result: { evidence, selection }, plan }: Props) {
         </div>)}
       </article>;
     })}
-  </details>;
+  </details></>;
 }
 
-export default function SupplyLists(props: Props & { list: SupplyList; setList: (key: SupplyList) => void }) {
-  const { result: { selection, evidence }, plan, expires, list, setList } = props;
+export default function SupplyLists(props: Props & ObservationControls & { list: SupplyList; setList: (key: SupplyList) => void }) {
+  const { result: { selection, evidence }, plan, expires, canAct, list, setList } = props;
   const [route, setRoute] = useState<Destination>();
   const [target, setTarget] = useState<number>();
   const tabs = useRef<HTMLDivElement>(null);
@@ -505,7 +608,7 @@ export default function SupplyLists(props: Props & { list: SupplyList; setList: 
     <div ref={tabs} className="sm-tabs" role="group" aria-label="Industry dispatch">
       {lists.map(key => <button key={key} aria-pressed={key === list} onClick={() => open(key)}>{key}</button>)}
     </div>
-    {list === 'Hauling' ? <InTransit result={props.result} transit={props.transit}/> :
+    {list === 'Hauling' ? <fieldset disabled={expires === 0}><InTransit result={props.result} transit={props.transit}/></fieldset> :
       !!props.transit.reports.length && <p className="sm-caption">Reported departures are separate from inventory at refresh.
         {' '}<button onClick={() => open('Hauling')}>Review in transit</button></p>}
     {!!plan.issues.length && list !== 'Outboxes' && <details className="sm-warnings">
@@ -514,7 +617,7 @@ export default function SupplyLists(props: Props & { list: SupplyList; setList: 
     </details>}
     {list === 'Start here' && <DispatchHome {...props} open={open}/>}
     {list === 'Outboxes' && <><Outboxes {...props} open={open}/><Products {...props}/></>}
-    {(list === 'Shopping' || list === 'Manufacturing' || list === 'Hauling') && <Legend list={list}/>}
+    {(list === 'Shopping' || list === 'Manufacturing' || list === 'Hauling') && <Legend list={list} bands={selection.priorityBands}/>}
     {list === 'Shopping' && <>
       <div className="sm-budget">
         <span>Wallet <b>{money(evidence.walletISK)}</b></span><span>Allocated <b>{money(plan.allocatedISK)}</b></span>
@@ -523,20 +626,21 @@ export default function SupplyLists(props: Props & { list: SupplyList; setList: 
       {plan.shopping.map((row, i) => <article key={row.typeId} tabIndex={-1} data-selected={target === row.typeId} id={'dispatch-Shopping-' + row.typeId}>
         <div className="sm-bar"><b>{i + 1}. {row.name}</b><Dot level={row.urgency}/></div>
         <p>Proposed bid <strong>{money(row.bidISK)}</strong> · Lowest sell {money(row.lowestSell)} · {row.reason}</p>
-        <p>Next lot <Dot level={row.nextLotUrgency}/> × {quantity(row.lot)} · Total {quantity(row.quantity / row.lot)} lots ({quantity(row.quantity)} units)</p>
+        <p>Next lot <Dot level={row.nextLotUrgency}/> × {quantity(Math.min(row.quantity, row.lot))} · Total {quantity(Math.ceil(row.quantity / row.lot))} lots ({quantity(row.quantity)} units)
+          {!!(row.quantity % row.lot) && ' · Final partial lot ' + unitCount(row.quantity % row.lot)}</p>
         <div className="sm-actions">
           <strong>{row.affordableLots === null ? 'Affordable quantity unknown' :
             'Affordable ' + quantity(row.affordableLots) + ' lots · ' + quantity(row.fundedQuantity) + ' units · ' + money(row.fundedISK)}</strong>
-          <Copy value={row.name} label="name" item={row.name} expires={expires}/>
-          <Copy value={row.bidISK} label="bid" item={row.name} expires={expires}/>
-          <Copy value={row.fundedQuantity} label="quantity" item={row.name} expires={expires}/>
+          <Copy value={row.name} label="name" item={row.name} expires={expires} canAct={canAct}/>
+          <Copy value={row.bidISK} label="bid" item={row.name} expires={expires} canAct={canAct}/>
+          <Copy value={row.fundedQuantity} label="quantity" item={row.name} expires={expires} canAct={canAct}/>
         </div>
         <details><summary>Allocation & fees · Station {selection.marketStationId}</summary>
           <p>{row.priority} · {percent(row.factoryPercent)} · Short {quantity(row.shortage)} units</p>
           <p>{quantity(row.factoryLots)} factory lots · {quantity(row.reserveLots)} reserve lots {row.reserveUrgency && <Dot level={row.reserveUrgency}/>}</p>
           <p>Best buy {money(row.highestBuy)} · Estimated broker fee {selection.feeBps / 100}% · Minimum {money(selection.minimumFeeISK)}</p>
           <p>Full fee {money(row.feeISK)} · Total {money(row.totalISK)}</p>
-          <Copy value={row.lowestSell} label="lowest sell" item={row.name} expires={expires}/>
+          <Copy value={row.lowestSell} label="lowest sell" item={row.name} expires={expires} canAct={canAct}/>
         </details>
       </article>)}
     </>}
@@ -546,13 +650,15 @@ export default function SupplyLists(props: Props & { list: SupplyList; setList: 
         <div className="sm-bar"><b>{i + 1}. {row.name}</b><Dot level={row.urgency}/></div>
         <p><strong>{quantity(row.runs)} runs → {quantity(row.output)} units</strong> · Blueprint {row.blueprint} · {row.reason}</p>
         <div className="sm-actions">
-          <Copy value={row.name} label="name" item={row.name} expires={expires}/>
-          <Copy value={row.runs} label="runs" item={row.name} expires={expires}/>
-          <Copy value={row.output} label="output" item={row.name} expires={expires}/>
+          <Copy value={row.name} label="name" item={row.name} expires={expires} canAct={canAct}/>
+          <Copy value={row.runs} label="runs" item={row.name} expires={expires} canAct={canAct}/>
+          <Copy value={row.output} label="output" item={row.name} expires={expires} canAct={canAct}/>
         </div>
         <details><summary>Inputs & blueprint</summary>
           <p>{row.priority} · {percent(row.factoryPercent)} · Short {quantity(row.shortage)} · Jobs incoming {quantity(row.incoming)}</p>
-          <p>Blueprint {row.blueprintTypeId} · {row.blueprint}{row.blueprint === 'copy' && ' · ' + quantity(row.copyRuns) + ' copy runs'}</p>
+          <p>Blueprint {row.blueprintTypeId} · {row.blueprint}{row.blueprint === 'copy' &&
+            ' · ' + (evidence.sources.some(s => s.label === selection.inventory + ' blueprint matches' && s.status === 'fresh')
+              ? 'at least ' : '') + quantity(row.copyRuns) + ' copy runs'}</p>
           <p>Inputs · {row.inputs.map(r => quantity(r.quantity) + ' ' + r.name).join(' · ')}</p>
           <p>Check run limits, skills, material efficiency and facilities in EVE.</p>
         </details>
@@ -561,9 +667,11 @@ export default function SupplyLists(props: Props & { list: SupplyList; setList: 
     {(list === 'Shopping' && !plan.shopping.length || list === 'Manufacturing' && !plan.manufacturing.length) &&
       <p>No confirmed tasks on this list. Check any missing evidence above.</p>}
     {list === 'Surplus' && <Surplus {...props} target={target}/>}
+    {selection.forecast && <Usage {...props}/>}
     <Coverage {...props}/>
     <details><summary>Sources & freshness</summary>
-      {evidence.sources.map((row, i) => <p key={i}>{row.label} · {row.status} · {row.expires ? 'Expires ' + date(row.expires) : 'Expiry unknown'}</p>)}
+      {evidence.sources.map((row, i) => <p key={i}>{row.label} · {expires === 0 && row.status === 'fresh'
+        ? 'fresh at last check' : row.status} · {row.expires ? 'Expiry ' + date(row.expires) : 'Expiry unknown'}</p>)}
     </details>
   </div>;
 }
