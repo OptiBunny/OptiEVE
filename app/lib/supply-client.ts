@@ -31,7 +31,7 @@ function same(actual: unknown, expected: unknown): boolean {
     Object.hasOwn(actual, key) && same((actual as Record<string, unknown>)[key], value));
 }
 
-function supply(value: unknown, request: SupplyRequest) {
+function supply(value: unknown, request: SupplyRequest, previousBinding?: string) {
   const result = value as SupplyResult;
   fields(result, 'selection evidence');
   check(same(result.selection, request));
@@ -84,7 +84,9 @@ function supply(value: unknown, request: SupplyRequest) {
     }
   }
   check(Array.isArray(e.issues) && e.issues.length <= 512 && e.issues.every(msg => text(msg, 2048)));
-  const now = Math.max(Date.now(), Date.parse(e.generatedAt));
+  // Validate the entire report at its generation time first. Only a
+  // well-formed response can be classified as expired during delivery.
+  const generated = Date.parse(e.generatedAt);
   const seen = new Set<string>(), fresh = new Map<string, number>();
   for (const source of e.sources) {
     fields(source, 'label status expires');
@@ -92,11 +94,14 @@ function supply(value: unknown, request: SupplyRequest) {
     seen.add(source.label);
     check(source.expires === null || stamp(source.expires));
     if (source.status === 'fresh') {
-      check(source.expires && Date.parse(source.expires) > now);
+      check(source.expires && Date.parse(source.expires) > generated);
       fresh.set(source.label, Date.parse(source.expires));
     }
   }
   const owner = request.inventory;
+  const matchExpiry = fresh.get(owner + ' blueprint matches');
+  if (matchExpiry !== undefined) check(e.sources.some(s => s.label === owner + ' blueprints' &&
+    s.status === 'unknown' && s.expires && Date.parse(s.expires) === matchExpiry));
   const allOrders = fresh.has('character orders') &&
     (owner === 'character' && request.wallet === 'character' || fresh.has('corporation orders'));
   check(e.walletISK === null || (money(e.walletISK) && fresh.has(request.wallet + ' wallet')));
@@ -104,16 +109,26 @@ function supply(value: unknown, request: SupplyRequest) {
   for (const rule of request.rules) for (const typeId of rule.typeIds)
     if (!policies.has(typeId) || rule.typeIds.length === 1) policies.set(typeId, rule.policy);
   const locations = supplyLocations(request);
+  const byLocation = request.reserveBands?.length || request.rules.some(rule => rule.reserveBands?.length || rule.factoryMax !== undefined);
   check(Array.isArray(e.items) && e.items.length <= 24);
   const materials = new Map<number, number[]>();
   for (const item of e.items) {
     fields(item, 'typeId name volumeM3 recipe stock pendingBuy ownBid blueprint copyRuns lowestSell highestBuy marketExpires' +
+      (request.forecast ? ' usage' : '') +
       (item?.sellAsOf === undefined ? '' : ' sellAsOf') +
       (request.surplus ? ' localSellISK ownLocalSell' : '') + (item?.cargo === undefined ? '' : ' cargo') +
       (item?.product === undefined ? '' : ' product'));
     const rule = request.rules.find(r => r.typeIds.length === 1 && r.typeIds[0] === item.typeId)
       ?? request.rules.find(r => r.typeIds.includes(item.typeId));
     check(!!rule?.purpose === (item.product !== undefined));
+    if (item.usage !== undefined) {
+      fields(item.usage, 'units starts basis reason');
+      const { units, starts, basis, reason } = item.usage;
+      check(text(reason) && quantity(units));
+      if (units === null) check(basis === 'unknown' && starts === 0);
+      else check(id(starts) && starts <= 50000 && units >= starts && fresh.has('Industry catalog') &&
+        fresh.has(owner + ' industry jobs') && (basis === 'base' || (basis === 'adjusted' && fresh.has(owner + ' blueprints'))));
+    }
     if (item.product !== undefined) {
       fields(item.product, 'delivered pending activeInput hubListed');
       const { delivered, pending, activeInput, hubListed } = item.product;
@@ -145,14 +160,24 @@ function supply(value: unknown, request: SupplyRequest) {
     }
     materials.set(typeId, [...inputs]);
     check(['unknown', 'missing', 'original', 'copy'].includes(item.blueprint));
-    check(item.blueprint === 'unknown' || (recipe && fresh.has(owner + ' blueprints') && fresh.has(owner + ' industry jobs')));
+    check(item.blueprint === 'unknown' || (recipe && fresh.has(owner + ' industry jobs') &&
+      (fresh.has(owner + ' blueprints') || (matchExpiry !== undefined && item.blueprint !== 'missing'))));
     check(item.blueprint === 'copy' ? item.copyRuns !== null && id(item.copyRuns) : item.copyRuns === null);
     check(Array.isArray(stock) && stock.length === locations.size);
     const required = new Set(locations);
+    let orderTotal: number | null = 0;
     for (const row of stock) {
       fields(row, 'locationId available deliveries incoming' + (row?.working === undefined ? '' : ' working') +
+        (byLocation ? ' pendingBuy' : '') +
         (row?.freight === undefined ? '' : ' freight'));
       check(required.delete(row.locationId) && quantity(row.available) && quantity(row.deliveries) && quantity(row.incoming));
+      if (byLocation) {
+        const n = row.pendingBuy;
+        check(n !== undefined && quantity(n) && (n === null || fresh.has(owner + ' orders')));
+        if (n) check(item.ownBid !== false);
+        const saleOnly = rule?.purpose && row.locationId === request.marketStationId && row.locationId !== request.factoryId;
+        if (!saleOnly) orderTotal = orderTotal === null || n === null ? null : orderTotal + n;
+      }
       const routes = request.freight?.filter(r => r.siteId === row.locationId) ?? [];
       for (const key of ['working', 'freight'] as const) {
         const parts = row[key];
@@ -173,6 +198,7 @@ function supply(value: unknown, request: SupplyRequest) {
       check(row.incoming === null || (fresh.has(owner + ' industry jobs') && (!row.incoming || recipe)));
     }
     check(item.pendingBuy === null || (quantity(item.pendingBuy) && fresh.has(owner + ' orders')));
+    if (byLocation) check(item.pendingBuy === (quantity(orderTotal) ? orderTotal : null));
     check(item.ownBid === null || (typeof item.ownBid === 'boolean' && allOrders && (!item.pendingBuy || item.ownBid)));
     const deadlines: number[] = [];
     for (const [side, price] of [['sell', item.lowestSell], ['buy', item.highestBuy]] as const) {
@@ -195,7 +221,7 @@ function supply(value: unknown, request: SupplyRequest) {
   }
   const hold = e.navigation?.hold;
   if (hold?.aboardISK != null) {
-    check(hold.expires && Date.parse(hold.expires) > now && fresh.has('Industry catalog'));
+    check(hold.expires && Date.parse(hold.expires) > generated && fresh.has('Industry catalog'));
     if (hold.aboardISK !== '0.00') {
       const prices = e.items.filter(item => item.sellAsOf);
       check(prices.length && prices.every(item => item.marketExpires && Date.parse(item.marketExpires) >= Date.parse(hold.expires!)));
@@ -225,6 +251,12 @@ function supply(value: unknown, request: SupplyRequest) {
   }
   for (const typeId of policies.keys()) visit(typeId);
   check(visited.size === materials.size);
+  const received = Date.now();
+  if ([...fresh.values()].some(t => t <= received) ||
+      (hold?.aboardISK != null && hold.expires && Date.parse(hold.expires) <= received)) {
+    check(e.binding && (!previousBinding || previousBinding === e.binding));
+    throw new SupplyClientError('The snapshot expired in transit. Refresh the plan to retry.', 408);
+  }
   return result;
 }
 
@@ -281,7 +313,8 @@ function failure(status: number) {
 }
 
 async function post<T>(path: string, request: unknown, signal: AbortSignal, parse: (value: unknown) => T): Promise<T> {
-  const cancelled = () => new SupplyClientError(signal.aborted ? 'Supply request cancelled.' : 'Supply Manager timed out. Reload before retrying.');
+  const cancelled = () => signal.aborted ? new SupplyClientError('Supply request cancelled.')
+    : new SupplyClientError('Supply Manager timed out. Reload before retrying.', 408);
   if (signal.aborted) throw cancelled();
   const controller = new AbortController();
   let cancel!: () => void;
@@ -291,26 +324,32 @@ async function post<T>(path: string, request: unknown, signal: AbortSignal, pars
   signal.addEventListener('abort', cancel, { once: true });
   const timeout = setTimeout(cancel, 65000);
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined, complete = false;
+  // Only interrupted transfers are transient. Keep malformed payloads,
+  // response bindings and access failures on the existing manual path.
+  async function transport<V>(read: () => Promise<V>): Promise<V> {
+    try { return await read(); } catch { throw failure(503); }
+  }
   async function load() {
     const payload = JSON.stringify(request);
     if (new TextEncoder().encode(payload).byteLength > (path === 'supply-items' ? 4096 : path === 'supply-trips' ? 65536 : 16384)) throw failure(413);
-    const response = await fetch('/api/eve/' + path, {
+    const response = await transport(() => fetch('/api/eve/' + path, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload,
       ...(path === 'supply-trips' && (request as TripAction).operation !== 'list' ? { keepalive: true } : {}),
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal,
-    });
+    }));
     const oversized = Number(response.headers.get('content-length')) > limit;
     if (controller.signal.aborted || response.status !== 200 || response.redirected || oversized ||
         !/^application\/json(?:;|$)/i.test(response.headers.get('content-type') ?? '')) {
       try { void response.body?.cancel().catch(() => {}); } catch {}
       throw failure(response.status === 200 && oversized ? 413 : response.status);
     }
-    reader = response.body?.getReader();
-    check(reader);
+    const stream = response.body?.getReader();
+    check(stream);
+    reader = stream;
     const decoder = new TextDecoder('utf-8', { fatal: true });
     let bytes = 0, body = '';
     while (true) {
-      const part = await reader.read();
+      const part = await transport(() => stream.read());
       controller.signal.throwIfAborted();
       if (part.done) { complete = true; break; }
       bytes += part.value.byteLength;
@@ -337,11 +376,11 @@ async function post<T>(path: string, request: unknown, signal: AbortSignal, pars
   }
 }
 
-export async function fetchSupply(request: SupplyRequest, signal: AbortSignal): Promise<SupplyResult> {
+export async function fetchSupply(request: SupplyRequest, signal: AbortSignal, previousBinding?: string): Promise<SupplyResult> {
   const issue = checkSupplySettings(request);
   if (issue) throw new SupplyClientError(issue);
   const snapshot = structuredClone(request);
-  return post('supply-manager', snapshot, signal, value => supply(value, snapshot));
+  return post('supply-manager', snapshot, signal, value => supply(value, snapshot, previousBinding));
 }
 
 // Only projections already accepted by this view can be reused. The server
@@ -352,7 +391,7 @@ export async function fetchSupplyRefresh(prior: SupplyResult, signal: AbortSigna
   const issue = checkSupplySettings(selection);
   if (issue) throw new SupplyClientError(issue);
   const full = async () => {
-    const result = await fetchSupply(selection, signal);
+    const result = await fetchSupply(selection, signal, evidence.binding);
     const inventoryRead = result.evidence.sources.some(source =>
       source.label === selection.inventory + ' assets' && source.status === 'fresh');
     return { result, inventoryRead };
@@ -380,8 +419,8 @@ export async function fetchSupplyRefresh(prior: SupplyResult, signal: AbortSigna
     fields(data, 'selection binding checkedAt ' + refresh.join(' '));
     check(same(data.selection, selection) && typeof data.binding === 'string' && /^[a-f0-9]{64}$/.test(data.binding));
     check(stamp(data.checkedAt) && Date.parse(data.checkedAt) >= generated);
-    const now = Math.max(start, Date.now(), Date.parse(data.checkedAt));
-    const fresh = (date: string | null) => !!date && stamp(date) && Date.parse(date) > now;
+    const checkedAt = Date.parse(data.checkedAt);
+    const fresh = (date: string | null) => !!date && stamp(date) && Date.parse(date) > checkedAt;
     if (refresh.includes('wallet')) {
       fields(data.wallet, 'walletISK expires');
       check(data.wallet && money(data.wallet.walletISK) && fresh(data.wallet.expires));
@@ -401,9 +440,24 @@ export async function fetchSupplyRefresh(prior: SupplyResult, signal: AbortSigna
     return data;
   });
   const completed = Math.max(start, Date.now(), Date.parse(patch.checkedAt));
+  // Validate all requested parts before checking delivery time. An early
+  // wallet expiry must never hide an invalid ship or a changed connection.
+  if ([patch.wallet?.expires, patch.location?.locationExpires, patch.ship?.shipExpires]
+    .some(date => date && Date.parse(date) <= completed)) {
+    check(patch.binding === binding);
+    throw new SupplyClientError('The update expired in transit. Refresh the plan to retry.', 408);
+  }
   // Only a full read can reconcile a changed hull or dock with the assets,
   // cargo and factory evidence. Never redate or transfer the old estimate.
-  if (patch.binding !== binding || !current(completed) ||
+  if (patch.binding !== binding) {
+    // A replacement may succeed, but a transient failure here must never
+    // leave the preceding owner's plan available for reference.
+    try { return await full(); } catch (error) {
+      if (signal.aborted) throw error;
+      check(false);
+    }
+  }
+  if (!current(completed) ||
       (patch.location && (patch.location.status !== nav?.status || patch.location.dockId !== nav.dockId)) ||
       (patch.ship && (patch.ship.shipId !== nav?.shipId || patch.ship.shipTypeId !== nav.shipTypeId))) return full();
   if (patch.wallet) {
@@ -415,7 +469,7 @@ export async function fetchSupplyRefresh(prior: SupplyResult, signal: AbortSigna
     if (nav.hold?.expires && Date.parse(nav.hold.expires) <= completed) delete nav.hold;
   }
   if ([knownWallet && wallet.expires, nav?.locationExpires, nav?.shipExpires].some(date => date && Date.parse(date) <= completed)) return full();
-  return { result: supply({ selection, evidence }, selection), inventoryRead: false };
+  return { result: supply({ selection, evidence }, selection, binding), inventoryRead: false };
 }
 
 export async function fetchTrips(request: TripAction, signal: AbortSignal): Promise<TripList> {

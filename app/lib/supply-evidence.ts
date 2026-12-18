@@ -153,6 +153,73 @@ function productionInputs(jobs: Row[]) {
   return (typeId: number) => used.has(typeId) ? true : uncertain ? null : false;
 }
 
+type Usage = NonNullable<SupplyMaterial['usage']>;
+
+// Each read replaces the whole observation window. Only direct materials
+// enter at installation. Neither an output nor a second sighting of the
+// same long-running job consumes the ingredients again.
+function factoryUsage(jobs: Row[] | null, library: Row[] | null, catalog: boolean, factoryId: number,
+  wanted: Set<number>, windowDays: number, asOf: number, retrieved: number) {
+  const unavailable = (reason: string): Usage => ({ units: null, starts: 0, basis: 'unknown', reason });
+  if (!catalog) return () => unavailable('Current recipes are unavailable.');
+  if (!jobs || !Number.isFinite(retrieved)) return () => unavailable('Job history is incomplete or expired.');
+  const since = asOf - windowDays * 86400000;
+  const blueprints = new Map(library?.map(bp => [bp.item_id, bp]));
+  const inputs = new Map<number, { product: number; materials: { typeId: number; quantity: number }[] }>();
+  const totals = new Map<number, { units: number; starts: number; adjusted: number }>();
+  const uncertain = new Set<number>();
+  for (const job of jobs) {
+    if (job.facility_id !== factoryId || job.activity_id !== 1) continue;
+    const start = manufacturingExpiryTime(job.start_date);
+    if (start === null || start > retrieved || start > asOf) return () => unavailable('Check factory job start times.');
+    if (start < since) continue;
+    const typeId = job.blueprint_type_id;
+    if (!integer(typeId) || !integer(job.product_type_id) || !integer(job.runs, 1, 1000000))
+      return () => unavailable('A manufacturing start lacks a valid product, blueprint or run count.');
+    let recipe = inputs.get(typeId);
+    if (!recipe) {
+      if (inputs.size >= 256) return () => unavailable('More than 256 factory recipes. Choose a shorter window.');
+      const { recipes } = lookupManufacturingRecipes({ blueprintTypeId: typeId });
+      const [row] = recipes;
+      if (recipes.length !== 1 || row.products.length !== 1 || !row.materials.length ||
+          new Set(row.materials.map(m => m.typeId)).size !== row.materials.length ||
+          row.materials.some(m => !integer(m.typeId) || !integer(m.quantity, 1, limit)))
+        return () => unavailable('A factory job lacks a unique, complete recipe.');
+      recipe = { product: row.products[0].typeId, materials: row.materials.filter(m => wanted.has(m.typeId)) };
+      inputs.set(typeId, recipe);
+    }
+    if (recipe.product !== job.product_type_id) return () => unavailable('A job product does not match its blueprint.');
+    // Research can change after delivery. Use only a matching, installed
+    // blueprint from an already available complete library. No facility
+    // multiplier is inferred from a job, its duration or its cost.
+    const bp = openJob(job) && blueprints.get(job.blueprint_id);
+    const me = bp && bp.type_id === typeId && integer(bp.material_efficiency, 0, 10) &&
+      (bp.quantity === -2 ? integer(bp.runs, 0) : (bp.quantity === -1 || bp.quantity === 1) && bp.runs === -1)
+      ? bp.material_efficiency : null;
+    for (const input of recipe.materials) {
+      const id = input.typeId;
+      if (!openJob(job) && job.status !== 'delivered') { uncertain.add(id); continue; }
+      const total = totals.get(id) ?? { units: 0, starts: 0, adjusted: 0 };
+      const runs = BigInt(job.runs);
+      const wholeJob = (BigInt(input.quantity) * runs * BigInt(100 - (me ?? 0)) + 99n) / 100n;
+      const units = wholeJob < runs ? runs : wholeJob;
+      if (units > BigInt(limit - total.units)) { uncertain.add(id); continue; }
+      total.units += Number(units);
+      total.starts++;
+      if (me !== null) total.adjusted++;
+      totals.set(id, total);
+    }
+  }
+  return (id: number): Usage => {
+    if (uncertain.has(id)) return unavailable('Cancelled or reverted starts or excessive quantities make usage uncertain.');
+    const total = totals.get(id);
+    if (!total) return unavailable('No matching manufacturing starts in this window.');
+    return { units: total.units, starts: total.starts, basis: total.adjusted ? 'adjusted' : 'base',
+      reason: 'Factory-wide estimate. Matched blueprint efficiency for ' + total.adjusted + ' of ' + total.starts +
+        (total.starts === 1 ? ' start.' : ' starts.') + ' Unmatched jobs use base quantities. Facility bonuses are unknown.' };
+  };
+}
+
 function pending(item: SupplyItem, sites: number[], orders: Row[] | null): number | null {
   if (!orders) return null;
   let quantity = 0;
@@ -207,7 +274,8 @@ function incoming(item: SupplyItem, locationId: number, jobs: ReturnType<typeof 
   return integer(quantity, 0, limit) ? quantity : null;
 }
 
-function blueprintAtFactory(item: SupplyItem, library: Row[] | null, jobs: ReturnType<typeof indexOpenJobs>, offices: Set<number>, args: SupplyRequest): Pick<SupplyMaterial, 'blueprint' | 'copyRuns'> {
+function blueprintAtFactory(item: SupplyItem, library: Row[] | null, jobs: ReturnType<typeof indexOpenJobs>,
+    offices: Set<number>, args: SupplyRequest, limited: boolean, knownLocations: Set<number>): Pick<SupplyMaterial, 'blueprint' | 'copyRuns'> {
   const unknown = { blueprint: 'unknown', copyRuns: null } as const;
   if (!library || !jobs || !item.recipe) return unknown;
   const busy = jobs.busy;
@@ -219,13 +287,19 @@ function blueprintAtFactory(item: SupplyItem, library: Row[] | null, jobs: Retur
     const division = /^CorpSAG([1-7])$/.exec(row.location_flag);
     const personal = args.inventory === 'character';
     if (personal ? row.location_flag !== 'Hangar' : !division) { incomplete = true; continue; }
-    if (row.location_id !== args.factoryId && !offices.has(row.location_id)) continue;
     if (division && !args.hangarDivisions?.includes(Number(division[1]))) continue;
+    if (row.location_id !== args.factoryId && !offices.has(row.location_id)) {
+      // An unresolved corporate office might still be at the factory.
+      if (!personal && !knownLocations.has(row.location_id)) incomplete = true;
+      continue;
+    }
     if (row.runs === -1 && (row.quantity === -1 || integer(row.quantity))) return { blueprint: 'original', copyRuns: null };
     if (row.quantity === -2 && integer(row.runs, 0)) runs += row.runs;
     else incomplete = true;
   }
-  if (incomplete || !Number.isSafeInteger(runs)) return unknown;
+  // At the provider cutoff only a lower bound is claimed. An unmatched
+  // office elsewhere cannot invalidate known runs in this factory.
+  if (!Number.isSafeInteger(runs) || (limited ? !runs : incomplete)) return unknown;
   return runs ? { blueprint: 'copy', copyRuns: runs } : { blueprint: 'missing', copyRuns: null };
 }
 
@@ -344,6 +418,7 @@ export function createSupplyReader(deps: Dependencies) {
       if (!rules.has(typeId) || rule.typeIds.length === 1) rules.set(typeId, rule);
     const products = new Set([...rules].filter(([, rule]) => rule.policy === 'make' &&
       (rule.purpose === 'finished' || rule.purpose === 'dual')).map(([id]) => id));
+    const includeCompleted = products.size > 0 || !!args.forecast;
     const sites = [...new Set([args.factoryId, ...args.reserveIds, ...args.pickupIds, ...args.deliveryIds,
       args.marketStationId, ...(args.stagingId ? [args.stagingId] : [])])];
     if (items.length < 1 || items.length > 24 || sites.length > 8) throw new EveError('Select up to 24 types and eight physical locations.');
@@ -396,7 +471,7 @@ export function createSupplyReader(deps: Dependencies) {
       const pageLimit = inventoryFeed ? 50 : 5;
       let total: number | null = null, modified: number | null = null;
       for (let page = 1; page <= pageLimit; page++) {
-        const parameters = { ...(paged ? { page } : {}), ...(dataset === 'industry_jobs' ? { includeCompleted: products.size > 0 } : {}) };
+        const parameters = { ...(paged ? { page } : {}), ...(dataset === 'industry_jobs' ? { includeCompleted } : {}) };
         const response = await fetchPrivate(owner, dataset, parameters, requestedId, optional);
         if (!response) return result;
         const { value, stamp } = response;
@@ -411,7 +486,7 @@ export function createSupplyReader(deps: Dependencies) {
           if (!record(row) || !integer(row[key]) || seen.has(row[key]) ||
               (dataset === 'orders' && !validOrder(row, owner === 'character', Date.parse(stamp.retrievedAt))) ||
               (dataset === 'industry_jobs' && (!integer(row.facility_id) || !integer(row.blueprint_id) || !integer(row.activity_id) ||
-                (!openJob(row) && !(products.size && ['delivered', 'cancelled', 'reverted'].includes(row.status as string)))))) return result;
+                (!openJob(row) && !(includeCompleted && ['delivered', 'cancelled', 'reverted'].includes(row.status as string)))))) return result;
           seen.add(row[key]);
           data.push(row);
         }
@@ -421,10 +496,6 @@ export function createSupplyReader(deps: Dependencies) {
             (total !== null && total !== p.pages) || !consistentPage(p, page, p.pages)) return result;
         // A missing slice can hide a listing or a busy blueprint just as easily as a stack.
         if (p.pages > 1 && (!value.data.length || modified === null || modified > Date.parse(stamp.retrievedAt))) return result;
-        if (dataset === 'blueprints' && data.length >= 25000) {
-          issues.add('Blueprint coverage may be truncated at 25,000 records. Verify availability before building.');
-          return result;
-        }
         total = p.pages;
         if (page === total) return { ...result, data };
       }
@@ -460,7 +531,9 @@ export function createSupplyReader(deps: Dependencies) {
         const structure = !surplus || granted(characterId, 'esi-universe.read_structures.v1')
           ? await fetchPrivate('character', 'structure', { structureId: id }) : null;
         const data = structure?.value.data;
-        site = { label, data: record(data) && integer(data.solar_system_id) ? data.solar_system_id : null, stamps: structure ? [structure.stamp] : [] };
+        const system = record(data) && (data.structure_id === undefined || data.structure_id === id) &&
+          integer(data.solar_system_id) ? data.solar_system_id : null;
+        site = { label, data: system, stamps: structure ? [structure.stamp] : [] };
       } else {
         const station = await attempt(() => market.stockStation(id, { signal }));
         site = { label, data: station?.solarSystemId ?? null, stamps: station ? [station] : [] };
@@ -595,7 +668,15 @@ export function createSupplyReader(deps: Dependencies) {
     const currentCatalog = usable({ label: 'Industry catalog', data: catalog?.status === 'current' ? true : null, stamps: catalog ? [catalog] : [] });
     if (catalog?.status === 'update_required')
       issues.add('Industry catalog update required. Refresh the catalog before relying on recipes or cargo volumes.');
-    const assetsRead = usable(assets), allJobs = usable(jobs), blueprints = library && usable(library);
+    const assetsRead = usable(assets), allJobs = usable(jobs);
+    // Validate every advertised page before retaining even a positive
+    // match. A possibly truncated library cannot prove absence or ME.
+    const limited = (library?.data?.length ?? 0) >= 25000;
+    const matches = library && usable(limited ? { ...library, label: inventory + ' blueprint matches' } : library);
+    if (limited && library) {
+      sources.push({ label: library.label, status: 'unknown', expires: earliest(library.stamps.map(s => manufacturingExpiryTime(s.cacheExpires))) });
+      issues.add('Blueprint coverage may be truncated at 25,000 records. Only verified factory matches count. Copy runs are a lower bound. Check unmatched blueprints manually.');
+    }
     const jobRows = allJobs?.filter(openJob) ?? null;
     const activeInput = products.size && currentCatalog && jobRows ? productionInputs(jobRows) : null;
     const navigation: Navigation = { status: 'unknown', dockId: null, shipId: null, shipTypeId: null, locationExpires: null, shipExpires: null };
@@ -693,18 +774,35 @@ export function createSupplyReader(deps: Dependencies) {
     const selectedOrders = inventory === 'character' ? personal : corp;
     const ordersConfirmed = !!connected && !!personal && (!useCorp || !!corp);
     const jobIndex = indexOpenJobs(jobRows, sites, typeIds);
+    const usage = args.forecast && factoryUsage(allJobs, limited ? null : matches, !!currentCatalog, args.factoryId, wanted,
+      args.forecast.windowDays, completed, Date.parse(jobs.stamps[0]?.retrievedAt ?? ''));
     const working = inventory === 'corporation' ? args.hangarDivisions : undefined;
     const freight = (siteId: number) => args.freight?.filter(r => r.siteId === siteId).map(r => r.division) ?? [];
-    const stock = projectStockByFacility({ rows: assetRows ?? [], resourceEntity: inventory, verifiedFacilityIds: verified,
+    // Reuse only fresh, independent facility lookups made for listing
+    // checks. An order address by itself cannot locate an office.
+    const outside = inventory === 'corporation' && assetRows && surplus && ordersConfirmed
+      ? [...systems].filter(([id, site]) => !sites.includes(id) && integer(site.data) &&
+          manufacturingSourceFreshness(site.stamps, completed, latest) === 'fresh').slice(0, 16)
+      : [];
+    const verifiedOutsideFacilityIds = outside.length ? usable({
+      label: 'Outside stock locations', stamps: outside.flatMap(([, site]) => site.stamps), data: outside.map(([id]) => id),
+    }) ?? [] : [];
+    const stock = projectStockByFacility({ rows: assetRows ?? [], resourceEntity: inventory, verifiedFacilityIds: verified, verifiedOutsideFacilityIds,
       materialTypeIds: typeIds, providerComplete: assetRows !== null, separateDeliveries: true },
-      id => working?.concat(freight(id)));
+      id => working?.concat(freight(id)), true);
     for (const [id, projection] of stock) {
       for (const issue of projection.issues) issues.add('Location ' + id + ' — ' + issue);
     }
     const offices = new Map(sites.map(id => [id, new Set<number>()]));
+    const knownLocations = new Set([...verified, ...verifiedOutsideFacilityIds]);
     if (inventory === 'corporation' && assetRows) for (const row of assetRows) {
-      if (row.location_flag === 'OfficeFolder' && row.is_singleton === true && integer(row.item_id) && integer(row.location_id))
-        offices.get(row.location_id)?.add(row.item_id);
+      if (row.location_flag !== 'OfficeFolder' || !integer(row.type_id) || row.quantity !== 1 || row.is_singleton !== true ||
+          (row.is_blueprint_copy !== undefined && row.is_blueprint_copy !== false) || !integer(row.item_id) ||
+          !integer(row.location_id) || !['station', 'item', 'other'].includes(row.location_type as string) ||
+          sites.includes(row.item_id) || verifiedOutsideFacilityIds.includes(row.item_id)) continue;
+      if (verified.includes(row.location_id)) offices.get(row.location_id)?.add(row.item_id);
+      if (verified.includes(row.location_id) || verifiedOutsideFacilityIds.includes(row.location_id) || row.location_type === 'station')
+        knownLocations.add(row.item_id);
     }
     function price(typeId: number, side: 'buy' | 'sell' | 'factory sell') {
       const local = side === 'factory sell';
@@ -729,6 +827,7 @@ export function createSupplyReader(deps: Dependencies) {
         asOf: side === 'sell' ? sellObservation(value) : null };
     }
     const workingSites = sites.filter(id => id !== args.marketStationId || id === args.factoryId);
+    const byLocation = args.reserveBands?.length || args.rules.some(rule => rule.reserveBands?.length || rule.factoryMax !== undefined);
     const materials = visible.map((original): SupplyMaterial => {
       const item = currentCatalog ? original : { ...original, recipe: null, volumeM3: null };
       const sell = price(item.typeId, 'sell'), buy = price(item.typeId, 'buy');
@@ -738,24 +837,32 @@ export function createSupplyReader(deps: Dependencies) {
       const orders = selectedOrders ? byType.get(item.typeId) ?? [] : null;
       // Hub purchases for sale products stay at the hub even if a new plan
       // also needs one of those products as an ingredient.
-      const pendingBuy = pending(item, products.has(item.typeId) ? workingSites : sites, orders);
+      const eligible = products.has(item.typeId) ? workingSites : sites;
+      const pendingBuy = pending(item, eligible, orders);
       if (pendingBuy === null && orders) issues.add('Type ' + item.typeId + ' has uncertain buy-order delivery coverage.');
       const positions = sites.map(locationId => {
         const projection = stock.get(locationId);
+        const known = projection?.quantities.find(q => q.typeId === item.typeId);
         const split = (divisions: number[]) => divisions.map(division => ({
-          division, quantity: projection?.complete ? projection.byDivision[division]?.[item.typeId] ?? 0 : null,
+          division, quantity: projection && known ? projection.byDivision[division]?.[item.typeId] ?? 0 : null,
         }));
         const work = working && split(working);
         const routed = split(freight(locationId));
         // The union is used for one projection only. Never feed an outbound
         // division back into production, surplus or reserve calculations.
-        const available = !projection?.complete ? null : work
+        const available = !known ? null : work
           ? work.reduce((total, row) => total + row.quantity!, 0)
-          : projection.quantities.find(q => q.typeId === item.typeId)?.quantity ?? null;
+          : known.quantity;
         const output = verified.includes(locationId) ? incoming(item, locationId, jobIndex, offices.get(locationId)!, args) : null;
         if (output === null && jobRows) issues.add('Type ' + item.typeId + ' has unconfirmed job output at ' + locationId + '. Check its recipe, output location and division.');
+        // A separate sale hub still needs space for its own purchases.
+        // Only the working-supply total above excludes these receipts.
+        const receipts = byLocation ? pending(item, [locationId], orders) : undefined;
+        if (receipts === null && orders && !eligible.includes(locationId))
+          issues.add('Type ' + item.typeId + ' has uncertain buy-order delivery coverage at sale hub ' + locationId + '.');
         return {
           locationId, incoming: output, available,
+          ...(receipts === undefined ? {} : { pendingBuy: receipts }),
           ...(work ? { working: work } : {}), ...(routed.length ? { freight: routed } : {}),
           deliveries: args.deliveryIds.includes(locationId) ? projection?.deliveries?.find(q => q.typeId === item.typeId)?.quantity ?? null : null,
         };
@@ -773,11 +880,12 @@ export function createSupplyReader(deps: Dependencies) {
         };
         if (Object.values(product).includes(null)) issues.add('Check production or listing coverage for type ' + item.typeId + '.');
       }
-      return { ...item, stock: positions, pendingBuy, ...(surplus ? { ownLocalSell, localSellISK } : {}),
+      return { ...item, stock: positions, pendingBuy, ...(usage ? { usage: usage(item.typeId) } : {}),
+        ...(surplus ? { ownLocalSell, localSellISK } : {}),
         ...(product ? { product } : {}),
         ...(asOf && integer(quantity, 1, limit) ? { cargo: { quantity, asOf } } : {}),
         ownBid: ordersConfirmed ? bids.has(item.typeId) : null,
-        ...blueprintAtFactory(item, verified.includes(args.factoryId) ? blueprints : null, jobIndex, offices.get(args.factoryId)!, args),
+        ...blueprintAtFactory(item, verified.includes(args.factoryId) ? matches : null, jobIndex, offices.get(args.factoryId)!, args, limited, knownLocations),
         lowestSell: sell?.price ?? null, highestBuy: buy?.price ?? null,
         ...(sell?.asOf ? { sellAsOf: sell.asOf } : {}),
         marketExpires: earliest([sell, buy].flatMap(level => level ? [manufacturingExpiryTime(level.expires)] : [])),

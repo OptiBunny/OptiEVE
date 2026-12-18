@@ -7,29 +7,44 @@ import { checkSupplySettings, supplyAccess, type SupplyAction, type SupplyProfil
 import { planSupply } from './lib/supply-planner';
 import { remainingPlan, type Departure } from './lib/supply-transit';
 import { tripScope, type TripAction, type TripList, type TripScope } from './lib/supply-trip-data';
-import type { SupplyRequest, SupplyRule, SupplyResult, SupplyPlan } from './lib/supply-types';
-import SupplyLists, { type SupplyList } from './supply-lists';
+import type { SupplyRequest, SupplyRule, SupplyResult, SupplyPlan, SupplyReserveBand, SupplyForecast } from './lib/supply-types';
+import SupplyLists, { type StockObservations, type SupplyList } from './supply-lists';
 
 type Props = {
   characters: Character[]; demo: boolean; openConnections: () => void;
   writes: TripWriteState[];
   setWrites: React.Dispatch<React.SetStateAction<TripWriteState[]>>;
 };
-type Rule = { [K in keyof SupplyRule]-?: string };
+type TextFields<T> = { [K in keyof T]-?: string };
+type RuleFields = TextFields<Omit<SupplyRule, 'reserveBands' | 'fixedTargets'>>;
+type Rule = RuleFields & { reserveBands: SupplyReserveBand[]; fixedTargets: boolean };
+type ForecastFields = TextFields<Omit<SupplyForecast, 'apply'>>;
+type Planning = {
+  pricingBasis: SupplyRequest['pricingBasis'];
+  reserveBands: SupplyReserveBand[];
+  priorities: TextFields<NonNullable<SupplyRequest['priorityBands']>>;
+  forecast: (ForecastFields & { apply: boolean }) | null;
+};
 type Route = { siteId: string; division: string; to: string };
-type Draft = { [K in Exclude<keyof SupplyRequest, 'characterId' | 'corporationId' | 'rules' | 'otherOwnedOrdersReviewed' | 'surplus' | 'freight'>
+type Draft = { [K in Exclude<keyof SupplyRequest, 'characterId' | 'corporationId' | 'rules' | 'otherOwnedOrdersReviewed' | 'surplus' | 'freight' | 'singleUnitMarker' |
+  'pricingBasis' | 'reserveBands' | 'priorityBands' | 'forecast'>
   | keyof NonNullable<SupplyRequest['surplus']>]-?: string };
 type View = { result: SupplyResult; plan: SupplyPlan; expires: number; snapshot: number; trips: TripList; current: string[] };
+const withinActionDeadline = (expires: number) => Date.now() < expires;
 type TripWrite = Exclude<TripAction, { operation: 'list' }>;
 export type TripWriteState =
   | { action: TripWrite; failure?: string; retryable?: boolean }
   | { action: TripScope; confirmation: string };
 const blank: Draft = { inventory: 'character', wallet: 'character', walletDivision: '1', hangarDivisions: '',
   factoryId: '', stagingId: '', marketStationId: '', marketRegionId: '', reserveIds: '', deliveryIds: '', pickupIds: '',
-  feeBps: '', minimumFeeISK: '', capacityM3: '', cargoLimitISK: '', factoryRegionId: '', factorySystemId: '',
-  thresholdISK: '2000000000', orderCapISK: '1000000000', saleStationId: '' };
+  feeBps: '', minimumFeeISK: '', capacityM3: '', cargoLimitISK: '', minimumTransferISK: '', factoryRegionId: '', factorySystemId: '',
+  thresholdISK: '', orderCapISK: '', saleStationId: '' };
 const emptyRoute = { siteId: '', division: '', to: '' };
-const rule: Rule = { typeIds: '', policy: 'buy', purpose: '', unit: 'units', demand: '0', upcoming: '0', reserved: '0', factory: '0', reserve: '0', lot: '1' };
+const ruleFields: RuleFields = { typeIds: '', policy: 'buy', purpose: '', unit: 'units', demand: '0', upcoming: '0',
+  reserved: '0', factory: '0', reserve: '0', lot: '1', reorder: '', factoryMax: '', factoryMaxUnit: '',
+  lotISK: '', minimumTransferISK: '', surplusRoute: '' };
+const rule: Rule = { ...ruleFields, reserveBands: [], fixedTargets: false };
+const forecastFields: ForecastFields = { windowDays: '', leadDays: '', safetyPercent: '', factoryDays: '', reserveDays: '' };
 const number = (s: string) => /^\d+$/.test(s) ? Number(s) : NaN;
 const ids = (s: string) => s.trim() ? s.trim().split(/[,\s]+/).map(number) : [];
 const message = (e: unknown) => e instanceof SupplyClientError ? e.message :
@@ -63,7 +78,9 @@ function fittedCapacity(input: string) {
   return value > 0 && value <= 1e12 && part.length <= 12 && capacityText(value) === canonical ? value : NaN;
 }
 
-function requestFor(c: Character, fields: Draft, rows: Rule[], reviewed: boolean, surplus: boolean, routes: Route[]): SupplyRequest {
+function requestFor(c: Character, fields: Draft, rows: Rule[], routes: Route[], planning: Planning,
+  { reviewed, surplus, singleUnitMarker }: { reviewed: boolean; surplus: boolean; singleUnitMarker: boolean }): SupplyRequest {
+  const { pricingBasis, priorities, forecast, reserveBands } = planning;
   return {
     characterId: c.characterId, corporationId: c.corporationId,
     inventory: fields.inventory as SupplyRequest['inventory'], wallet: fields.wallet as SupplyRequest['wallet'],
@@ -81,10 +98,28 @@ function requestFor(c: Character, fields: Draft, rows: Rule[], reviewed: boolean
     reserveIds: ids(fields.reserveIds), deliveryIds: ids(fields.deliveryIds), pickupIds: ids(fields.pickupIds),
     feeBps: number(fields.feeBps), minimumFeeISK: fields.minimumFeeISK,
     ...(fields.cargoLimitISK ? { cargoLimitISK: fields.cargoLimitISK } : {}),
+    ...(fields.minimumTransferISK ? { minimumTransferISK: fields.minimumTransferISK } : {}),
+    ...(singleUnitMarker ? { singleUnitMarker: true } : {}),
+    ...(pricingBasis ? { pricingBasis } : {}),
+    ...(reserveBands.length ? { reserveBands } : {}),
+    ...(Object.values(priorities).some(Boolean) ? { priorityBands: {
+      critical: number(priorities.critical), high: number(priorities.high), medium: number(priorities.medium),
+    } } : {}),
+    ...(forecast ? { forecast: {
+      windowDays: number(forecast.windowDays), leadDays: number(forecast.leadDays), safetyPercent: number(forecast.safetyPercent),
+      factoryDays: number(forecast.factoryDays), reserveDays: number(forecast.reserveDays), apply: forecast.apply,
+    } } : {}),
     capacityM3: fittedCapacity(fields.capacityM3),
     otherOwnedOrdersReviewed: reviewed,
     rules: rows.map(r => ({ typeIds: ids(r.typeIds), policy: r.policy as SupplyRule['policy'], unit: r.unit as SupplyRule['unit'],
       ...(r.policy === 'make' && r.purpose ? { purpose: r.purpose as SupplyRule['purpose'] } : {}),
+      ...(r.reorder ? { reorder: r.reorder } : {}),
+      ...(r.factoryMax ? { factoryMax: r.factoryMax, factoryMaxUnit: (r.factoryMaxUnit || r.unit) as SupplyRule['unit'] } : {}),
+      ...(r.lotISK ? { lotISK: r.lotISK } : {}),
+      ...(r.minimumTransferISK ? { minimumTransferISK: r.minimumTransferISK } : {}),
+      ...(r.reserveBands.length ? { reserveBands: r.reserveBands } : {}),
+      ...(r.surplusRoute ? { surplusRoute: r.surplusRoute as SupplyRule['surplusRoute'] } : {}),
+      ...(r.fixedTargets ? { fixedTargets: true } : {}),
       factory: r.factory, reserve: r.reserve, demand: number(r.demand), upcoming: number(r.upcoming),
       reserved: number(r.reserved), lot: number(r.lot) })),
   };
@@ -97,7 +132,95 @@ function readFields<T extends Record<string, string>>(defaults: T, saved: object
   })) as T;
 }
 
-function Materials({ rows, labels, update }: { rows: Rule[]; labels?: Record<number, string>; update: (next: Rule[]) => void }) {
+function planningFor(saved?: SupplyRequest | null): Planning {
+  return {
+    pricingBasis: saved?.pricingBasis,
+    reserveBands: saved?.reserveBands ?? [],
+    priorities: readFields({ critical: '', high: '', medium: '' }, saved?.priorityBands ?? {}),
+    forecast: saved?.forecast ? { ...readFields(forecastFields, saved.forecast), apply: saved.forecast.apply } : null,
+  };
+}
+
+function ReserveBands({ scope, sites, bands, update }: {
+  scope: 'Profile' | 'Rule'; sites: number[]; bands: SupplyReserveBand[]; update: (next: SupplyReserveBand[]) => void;
+}) {
+  const unused = sites.filter(id => !bands.some(band => band.siteId === id));
+  if (!sites.length && !bands.length) return null;
+  return <>
+    <p>{scope === 'Profile' ? 'These site defaults apply only to materials with a positive reserve target.' :
+      'Override the profile for a site, even when the reserve target is zero. Set both limits to zero to skip storage there.'}</p>
+    {bands.map((band, i) => {
+      const edit = (patch: Partial<SupplyReserveBand>) =>
+        update(bands.map((other, j) => i === j ? { ...band, ...patch } : other));
+      const missing = !sites.includes(band.siteId);
+      return <fieldset key={i} className="sm-rule">
+        <legend>{scope} reserve band {i + 1}</legend>
+        <div className="sm-fields">
+          <label>{scope} reserve site<select value={band.siteId} onChange={e => edit({ siteId: number(e.target.value) })}>
+            {missing && <option value={band.siteId} disabled>Removed site {band.siteId}</option>}
+            {sites.map(id => <option key={id} value={id} disabled={id !== band.siteId && !unused.includes(id)}>{id}</option>)}
+          </select></label>
+          <label>{scope} reserve unit<select value={band.unit} onChange={e => edit({ unit: e.target.value === 'ISK' ? 'ISK' : 'units' })}>
+            <option value="units">Units</option><option>ISK</option>
+          </select></label>
+          <label>{scope} reserve minimum<input value={band.minimum} inputMode="decimal" maxLength={18}
+            onChange={e => edit({ minimum: e.target.value })}/></label>
+          <label>{scope} reserve ceiling<input value={band.ceiling} inputMode="decimal" maxLength={18}
+            onChange={e => edit({ ceiling: e.target.value })}/></label>
+          <button onClick={() => update(bands.filter((_, j) => i !== j))}>Remove band</button>
+        </div>
+        {missing && <p role="alert">This site is no longer a reserve. Choose another site or remove this band.</p>}
+      </fieldset>;
+    })}
+    {unused.length > 0 && <button onClick={() => update([...bands, { siteId: unused[0], unit: 'units', minimum: '', ceiling: '' }])}>
+      + Add {scope === 'Profile' ? 'profile' : 'rule'} reserve band</button>}
+  </>;
+}
+
+function PlanningOptions({ value, sites, update }: { value: Planning; sites: number[]; update: (next: Planning) => void }) {
+  const { priorities, forecast } = value;
+  const priority = (key: keyof typeof priorities, label: string) => <label>{label}
+    <input value={priorities[key]} inputMode="numeric" maxLength={2}
+      onChange={e => update({ ...value, priorities: { ...priorities, [key]: e.target.value } })}/></label>;
+  const days = (key: keyof ForecastFields, label: string) => forecast && <label>{label}
+    <input value={forecast[key]} inputMode="numeric" maxLength={3}
+      onChange={e => update({ ...value, forecast: { ...forecast, [key]: e.target.value } })}/></label>;
+  return <details>
+    <summary>Advanced planning defaults</summary>
+    <div className="sm-fields">
+      <label>Planning price<select value={value.pricingBasis ?? 'sell'} onChange={e =>
+        update({ ...value, pricingBasis: e.target.value === 'buy' ? 'buy' : 'sell' })}>
+        <option value="sell">Lowest sell</option><option value="buy">Highest buy</option>
+      </select></label>
+    </div>
+    <p>Use this station price for targets, limits, purchase lots, forecasts and reserve transfers.
+      Bids, sale quotes and cargo values keep their own pricing.</p>
+    <ReserveBands scope="Profile" sites={sites} bands={value.reserveBands} update={reserveBands => update({ ...value, reserveBands })}/>
+    <h3>Factory coverage priorities</h3>
+    <p>For hauling and manufacturing, enter three increasing percentages from 1 to 99.
+      Leave all three blank to use the usual thresholds.</p>
+    <div className="sm-fields">
+      {priority('critical', 'Critical below (%)')}{priority('high', 'High below (%)')}{priority('medium', 'Medium below (%)')}
+    </div>
+    <h3>Demand forecast</h3>
+    <label className="sm-check"><input type="checkbox" checked={!!forecast} onChange={e =>
+      update({ ...value, forecast: e.target.checked ? { ...forecastFields, apply: false } : null })}/>Estimate demand from job starts</label>
+    {forecast && <>
+      <p>Use whole numbers. Fewer than two observed job starts leave the manual targets in place.</p>
+      <div className="sm-fields">
+        {days('windowDays', 'History (1–90 days)')}{days('leadDays', 'Lead time (0–365 days)')}
+        {days('safetyPercent', 'Safety stock (0–500%)')}
+        {days('factoryDays', 'Factory cover (1–365 days)')}{days('reserveDays', 'Reserve cover (1–365 days)')}
+      </div>
+      <label className="sm-check"><input type="checkbox" checked={forecast.apply} onChange={e =>
+        update({ ...value, forecast: { ...forecast, apply: e.target.checked } })}/>Use forecast targets except on fixed rules</label>
+    </>}
+  </details>;
+}
+
+function Materials({ rows, labels, sites, update }: {
+  rows: Rule[]; labels?: Record<number, string>; sites: number[]; update: (next: Rule[]) => void;
+}) {
   const entered = new Set(rows.flatMap(row => ids(row.typeIds)).filter(id => Number.isSafeInteger(id) && id > 0)).size;
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<{ typeId: number; name: string }[]>([]);
@@ -137,8 +260,14 @@ function Materials({ rows, labels, update }: { rows: Rule[]; labels?: Record<num
         setNames({ ...names, [item.typeId]: item.name }); setResults([]); setQuery('');
       }}>+ {item.name} · {item.typeId}</button>)}</div>}
     {rows.map((r, i) => {
-      const change = (k: keyof Rule, value: string) => update(rows.map((other, j) => i === j ? { ...r, [k]: value } : other));
-      const field = (k: keyof Rule, label: string) => <label>{label}<input value={r[k]} maxLength={k === 'typeIds' ? 350 : 18}
+      const change = <K extends keyof Rule>(k: K, value: Rule[K]) => {
+        const next = { ...r, [k]: value };
+        if (next.factoryMax && !next.factoryMaxUnit) next.factoryMaxUnit = next.unit;
+        if (next.policy !== 'make' && next.surplusRoute === 'market') next.surplusRoute = '';
+        if (next.policy === 'make' && next.purpose && next.surplusRoute === 'storage') next.surplusRoute = '';
+        update(rows.map((other, j) => i === j ? next : other));
+      };
+      const field = (k: keyof RuleFields, label: string) => <label>{label}<input value={r[k]} maxLength={k === 'typeIds' ? 350 : 18}
         inputMode={k === 'typeIds' ? 'text' : 'decimal'} onChange={e => change(k, e.target.value)}/></label>;
       return <fieldset key={i} className="sm-rule">
         <legend>{'Rule ' + (i + 1)} · {ids(r.typeIds).map(id => names[id] || labels?.[id] || ('Type ' + id)).join(', ') || 'New material'}</legend>
@@ -156,13 +285,37 @@ function Materials({ rows, labels, update }: { rows: Rule[]; labels?: Record<num
           {field('demand', 'Production need')}{field('upcoming', 'Upcoming need')}{field('reserved', 'Held at factory')}
           <button onClick={() => update(rows.filter((_, j) => j !== i))}>Remove rule</button>
         </div>
+        <details>
+          <summary>Advanced rule settings</summary>
+          <p>Use the target unit for the reorder point. The factory upper limit replaces the shared surplus limit for this rule.
+            Leave these fields blank to use the usual targets and limits.</p>
+          <div className="sm-fields">
+            {field('reorder', 'Reorder point')}
+            {field('factoryMax', 'Factory upper limit')}
+            <label>Upper limit unit<select value={r.factoryMaxUnit || r.unit} onChange={e => change('factoryMaxUnit', e.target.value)}>
+              <option value="units">Units</option><option>ISK</option>
+            </select></label>
+            {field('lotISK', 'Purchase lot (ISK)')}
+            {field('minimumTransferISK', 'Rule transfer minimum (ISK)')}
+            <label>Surplus destination<select value={r.surplusRoute} onChange={e => change('surplusRoute', e.target.value)}>
+              <option value="">Automatic</option><option value="hold">Keep at factory</option>
+              {!(r.policy === 'make' && r.purpose) && <option value="storage">Reserve storage</option>}
+              {r.policy === 'make' && <option value="market">Trade hub</option>}
+            </select></label>
+          </div>
+          <p>An ISK lot overrides the unit lot. A blank transfer minimum uses the profile minimum.
+            Enter zero to turn it off for this rule.</p>
+          <label className="sm-check"><input type="checkbox" checked={r.fixedTargets}
+            onChange={e => change('fixedTargets', e.target.checked)}/>Keep manual targets when forecasts are applied</label>
+          <ReserveBands scope="Rule" sites={sites} bands={r.reserveBands} update={bands => change('reserveBands', bands)}/>
+        </details>
         {r.policy === 'make' && r.purpose && <p>Trade hub products use delivered job evidence and physical stock.
           {r.purpose === 'finished' ? ' Finished goods skip working targets. Choose dual use for production inputs.' :
             ' Dual use protects stock targets and production needs.'} Neither uses local sales or the surplus threshold.</p>}
       </fieldset>;
     })}
     <p>Targets are buffers after demand. Enter extra production needs, upcoming needs and physically held units separately.
-      Exclude installed inputs and ingredients calculated by Make. Each reserve gets its own target. Lots and needs use whole units.</p>
+      Exclude installed inputs and ingredients calculated by Make. Each reserve gets its own target. Unit lots and needs use whole units.</p>
   </section>;
 }
 
@@ -172,17 +325,21 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
   const [selected, setSelected] = useState(characters[0]?.characterId);
   const [profiles, setProfiles] = useState<SupplyProfiles>(empty);
   const [fields, setFields] = useState(blank);
+  const [planning, setPlanning] = useState(() => planningFor());
   const [rows, setRows] = useState<Rule[]>([]);
   const [reviewed, setReviewed] = useState(false);
   const [surplus, setSurplus] = useState(false);
+  const [singleUnitMarker, setSingleUnitMarker] = useState(false);
   const [name, setName] = useState('');
   const [confirm, setConfirm] = useState(false);
   const [loading, setBusy] = useState(demo || !characters.length ? '' : 'Opening profiles…');
   const [notice, setNotice] = useState('');
   const [view, renderView] = useState<View | null>(null);
+  const [observations, setObservations] = useState<StockObservations>();
   const accepted = useRef<View | null>(null);
   const editing = useRef(false);
   const [expired, setExpired] = useState(false);
+  const withdrawn = useRef(false);
   const sequence = useRef(0);
   const writing = useRef(false);
   const [expanded, setExpanded] = useState(true);
@@ -223,17 +380,37 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
     editing.current = false;
     renderView(next);
   }, []);
+  function cancelRead() {
+    const active = reading.current;
+    if (!active) return;
+    reading.current = null;
+    if (pending.current === active) {
+      pending.current = null;
+      setBusy('');
+    }
+    active.abort();
+  }
   function showSetup(open: boolean) {
+    if (activeSetup.current !== setupKey || view !== accepted.current || writing.current || write) return;
     retireSetup();
     editing.current = open;
-    if (open) reading.current?.abort();
+    if (open) cancelRead();
     setExpanded(open);
   }
   function currentView() {
     return !!view && view === accepted.current && !editing.current;
   }
-  function reset() {
+  const referenceOnly = expired || failed || !!busy || !!write;
+  // An old handler can fire after a timer or a new request has retired its
+  // action, before the disabled controls have committed.
+  function canAct() {
+    return !!view && currentView() && !referenceOnly && !withdrawn.current && !reading.current &&
+      !writing.current && withinActionDeadline(view.expires);
+  }
+  function reset(keepObservations = false) {
+    cancelRead();
     retireSetup();
+    if (!keepObservations) setObservations(undefined);
     setFailed(false);
     if (confirmation) setWrites(all => all.filter(entry => entry !== status));
     setView(null); setConfirm(false); setNotice('');
@@ -244,11 +421,16 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
     if (list.characterId !== c.characterId || (saved && !supplyAccess(saved, c))) throw new Error();
     retireSetup();
     setSelected(c.characterId); setProfiles(list); setReviewed(false); setConfirm(false);
+    setObservations(undefined);
     setSurplus(!!saved?.surplus);
+    setSingleUnitMarker(saved?.singleUnitMarker === true);
     setRoutes(saved?.freight?.map(r => readFields(emptyRoute, r)) ?? []);
     setList('Start here');
     setFields(saved ? readFields(blank, { ...saved, ...saved.surplus }) : blank);
-    setRows(saved ? saved.rules.map(r => readFields(rule, r)) : []);
+    setPlanning(planningFor(saved));
+    setRows(saved ? saved.rules.map(r => ({
+      ...readFields(ruleFields, r), reserveBands: r.reserveBands ?? [], fixedTargets: r.fixedTargets === true,
+    })) : []);
     setName(saved ? profile!.name : ''); setView(null); setExpanded(!saved); setNotice(note);
   }, [retireSetup, setView]);
 
@@ -299,10 +481,10 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
   }
   function run(action: 'refresh' | 'save' | 'new' | 'automatic') {
     if (action === 'automatic') {
-      if (!currentView() || busy || write || writing.current || reading.current) return;
+      if (!currentView() || failed || busy || write || writing.current || reading.current) return;
     } else if (!canSubmitSetup()) return;
     const prior = action === 'automatic' ? view : null;
-    const s = prior?.result.selection ?? requestFor(character!, fields, rows, reviewed, surplus, routes);
+    const s = prior?.result.selection ?? requestFor(character!, fields, rows, routes, planning, { reviewed, surplus, singleUnitMarker });
     const problem = Number.isNaN(s.capacityM3)
       ? 'Enter a positive fitted capacity up to 1 trillion m³ with at most 12 decimal places. Use fewer digits if the value would round.'
       : checkSupplySettings(s);
@@ -312,13 +494,31 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
         ...(action === 'save' && active ? { id: active.id, revision: active.revision } : {}) });
       return;
     }
-    if (prior) setNotice('');
-    else reset();
+    // Keep a previous plan for reference only when this is the same setup.
+    // A manual retry still makes a full request, never a selective read.
+    let previous = allowed && view && view === accepted.current && view.result.evidence.binding &&
+      JSON.stringify(view.result.selection) === JSON.stringify(s) ? view : null;
+    if (prior && allowed) setNotice('');
+    else if (action === 'refresh' && previous) {
+      retireSetup();
+      if (confirmation) setWrites(all => all.filter(entry => entry !== status));
+      setConfirm(false);
+      setExpanded(false);
+      editing.current = false;
+      if (!failed) setNotice('');
+    } else reset(action === 'refresh' && allowed);
     if (problem) { setNotice(problem); setExpanded(true); return; }
     if (!allowed) { setNotice('Check access to the selected inventory and wallet in Connections.'); return; }
     pending.current?.abort();
     const controller = reading.current = pending.current = new AbortController();
-    const fail = (note: string) => { setView(null); setNotice(note); setFailed(true); };
+    const discard = () => { previous = null; setView(null); setObservations(undefined); };
+    const fail = (note: string, transient = false) => {
+      if (transient && previous && previous === accepted.current) {
+        withdrawn.current = true;
+        setView({ ...previous });
+      } else discard();
+      setNotice(note); setFailed(true);
+    };
     setBusy('Checking saved trips…');
     let restored = false;
     const request = { ...tripScope(s), operation: 'list' } as const;
@@ -328,11 +528,13 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
         fail('The connection or pending trips changed. Refresh the plan before loading cargo.');
         return;
       }
+      if (previous && trips.revision !== previous.trips.revision) discard();
       restored = true;
       setBusy('Checking stock, orders, jobs and prices…');
       const { result, inventoryRead } = prior ? await fetchSupplyRefresh(prior.result, controller.signal)
-        : { result: await fetchSupply(s, controller.signal), inventoryRead: true };
+        : { result: await fetchSupply(s, controller.signal, previous?.result.evidence.binding), inventoryRead: true };
       if (controller.signal.aborted) return;
+      if (previous && previous.result.evidence.binding !== result.evidence.binding) discard();
       // Another window can report a load while the stock reads are in flight.
       // The revision also binds this read to the same owner and connection.
       restored = false;
@@ -347,22 +549,32 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
       const { evidence } = result;
       const expires = Math.min(Date.parse(evidence.generatedAt) + 300000, ...evidence.sources
         .filter(row => row.status === 'fresh' && row.expires).map(row => Date.parse(row.expires!)));
-      if (expires <= Date.now()) { fail('The snapshot has already expired. Please refresh.'); return; }
+      if (expires <= Date.now()) { fail('The new snapshot expired during the read. Refresh the plan to retry.', true); return; }
       // Only a new inventory observation can move a departure from the
       // current pick list to manual reconciliation against refreshed stock.
       const retained = !inventoryRead && prior;
       const snapshot = retained ? retained.snapshot : ++sequence.current;
       const current = retained ? retained.current : [];
+      // Only carry manually captured totals across the same verified connection
+      // and complete planning selection.
+      const scope = JSON.stringify([evidence.binding, result.selection]);
+      setObservations(old => evidence.binding && old?.scope === scope ? old : undefined);
       // The new plan is usable even when only the wallet deadline changed
       // and the physical inventory snapshot is still the same.
-      setExpired(false);
-      setView({ result, plan: planSupply(s, evidence), expires, snapshot, trips, current });
+      withdrawn.current = false;
+      setExpired(false); setFailed(false); setNotice('');
+      setView({ result, plan: planSupply(s, evidence, trips.trips.filter(t => !current.includes(t.id))), expires, snapshot, trips, current });
       setExpanded(false);
       if (trips.trips.length && !retained) setNotice('Restored pending trips. Check Hauling before loading.');
     }).catch(e => {
-      if (!controller.signal.aborted && e instanceof SupplyClientError && e.status === 422) setExpanded(true);
-      if (!controller.signal.aborted) fail(restored ? message(e) :
-        'Could not verify pending trips. Recommendations are paused. Check access and choose Refresh plan to retry.');
+      if (controller.signal.aborted) return;
+      const code = e instanceof SupplyClientError ? e.status : 0;
+      if (code === 422) setExpanded(true);
+      // The reader can report an owner mismatch as 502. Only known
+      // interruptions may keep the preceding plan available for reference.
+      fail(restored ? message(e) :
+        'Could not verify pending trips. Recommendations are paused. Check access and choose Refresh plan to retry.',
+        code === 408 || code === 429 || code === 503 || code === 504);
     })
       .finally(() => {
         if (reading.current === controller) reading.current = null;
@@ -382,6 +594,7 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
     }
     setRows(next);
   }
+  const reserveSites = [...new Set(ids(fields.reserveIds).filter(id => Number.isSafeInteger(id) && id > 0))].slice(0, 8);
   const entry = (key: keyof Draft, label: string, placeholder = '') =>
     <label>{label}<input value={fields[key]} maxLength={160} placeholder={placeholder}
       onChange={e => update(key, e.target.value)}/></label>;
@@ -419,7 +632,15 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
       if (view && view === accepted.current && view.trips.revision === action.revision) {
         const current = action.operation === 'report' ? [...view.current, action.trip.id] :
           view.current.filter(id => id !== action.id);
-        setView({ ...view, trips: updated, current });
+        if (action.operation === 'clear' && !view.current.includes(action.id)) {
+          try {
+            const plan = planSupply(view.result.selection, view.result.evidence, updated.trips.filter(t => !current.includes(t.id)));
+            setView({ ...view, trips: updated, current, plan });
+          } catch {
+            setView(null);
+            setNotice('Report cleared. Refresh the plan to check remaining stock.');
+          }
+        } else setView({ ...view, trips: updated, current });
       }
     } catch (error) {
       setView(null);
@@ -439,14 +660,14 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
     } finally { writing.current = false; }
   }
   function report(entry: Departure) {
-    if (!view || !currentView() || reading.current || expired) return;
+    if (!view || !canAct()) return;
     const { snapshot, ...payload } = entry;
     if (snapshot !== view.snapshot) return;
     void changeTrip({ ...tripScope(view.trips), operation: 'report', revision: view.trips.revision,
       trip: { ...payload, id: crypto.randomUUID() } });
   }
   function clear(entry: Departure) {
-    if (!currentView() || reading.current) return;
+    if (!canAct()) return;
     const trip = reports.find(row => row === entry);
     if (trip && view) void changeTrip({ ...tripScope(view.trips), operation: 'clear', revision: view.trips.revision, id: trip.id });
   }
@@ -458,22 +679,24 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
           {selection && <> · Factory {selection.factoryId} · {dispatchSources(selection)}</>}
         </p>
         <h1>Industry dispatch</h1>
-        <p className="sm-caption">{view ? 'Updated ' + time(view.result.evidence.generatedAt) + ' · Use by ' + time(view.expires) :
+        <p className="sm-caption">{view ? 'Updated ' + time(view.result.evidence.generatedAt) + (referenceOnly ? '' : ' · Use by ' + time(view.expires)) :
           'Refresh to check current stock and prices'} · Advisory only</p>
       </div>
-      {view && !expanded && !busy && <div className="sm-actions">
+      {view && !expanded && !write && <div className="sm-actions">
         <button onClick={() => showSetup(true)}>Edit setup</button>
-        <button className="sm-primary" onClick={() => run('refresh')}>Refresh plan</button>
+        <button disabled={!!busy} className="sm-primary" onClick={() => run('refresh')}>Refresh plan</button>
       </div>}
     </div>
     <div role="status" className="sm-note">{busy || write?.failure || [confirmation, notice].filter(Boolean).join(' ')}</div>
     <EveRefresh data={view?.result.evidence} busy={!!busy} paused={expanded || !!write}
       validUntil={view?.expires} onExpire={() => {
-        if (view && view.result === accepted.current?.result) setExpired(true);
+        if (view && view.result === accepted.current?.result) { withdrawn.current = true; setExpired(true); }
       }}
       error={failed ? notice : ''} onRefresh={() => run('automatic')} cancel={() => reading.current?.abort()}/>
-    {view && expired && !busy && !expanded &&
-      <p role="status">Snapshot expired. Refresh the plan before using these quantities.</p>}
+    {view && referenceOnly && !expanded && !write && <p className="sm-reference" role="status">
+      {expired && 'Snapshot expired. '}Previous plan for reference only. Browse the lists or edit setup.
+      {busy ? ' Wait for updated quantities before acting.' : ' Choose Refresh plan to retry before acting.'}
+    </p>}
     <fieldset disabled={!!busy || !!write} hidden={!!view && !expanded || !!write?.failure}>
       <div className="sm-actions">
         <label>Character<select value={selected} onChange={e => profilesAction({ operation: 'list', characterId: Number(e.target.value) })}>
@@ -510,12 +733,22 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
           {entry('reserveIds', 'Reserve IDs', 'Optional')}{entry('pickupIds', 'Pickup IDs', 'Optional')}
           {entry('deliveryIds', 'Delivery hangar site IDs', 'Optional')}{entry('capacityM3', 'Fitted general hold (m³)', 'Optional estimate')}
           {entry('cargoLimitISK', 'Cargo limit per ship (ISK)', 'Optional per trip')}
+          {entry('minimumTransferISK', 'Minimum reserve transfer (ISK)', 'Blank for no minimum')}
           {entry('feeBps', 'Broker rate (bp)', '100 bp = 1%')}{entry('minimumFeeISK', 'Minimum fee (ISK)')}
         </div>
         <p>Use a station with a public market. Personal stock uses the item hangar. Factory, market, staging and reserves are also pickup sites.
           Staging splits market trips into two legs. Local factory and reserve trips stay direct.
           Enter comma-separated site IDs, up to eight distinct locations. Only selected delivery hangars count.
           Enter your usual fitted general hold for trip estimates. Exclude specialized bays. Verify docking, hangar access and fees in EVE.</p>
+        <p>The transfer minimum applies to each material between the factory and each reserve in either direction.
+          A move qualifies when the units to move are worth at least the minimum at the selected planning price.
+          Dedicated freight is exempt from the minimum. Check your orders below to get prices.
+          Cargo limits apply separately when packing.</p>
+        <label className="sm-check"><input type="checkbox" checked={singleUnitMarker} onChange={event => {
+          reset(); setSingleUnitMarker(event.target.checked);
+        }}/>Treat one unit as an out-of-stock marker</label>
+        <p>When all eligible stacks at a site total exactly one unit, leave it in place and plan with zero available.
+          Two or more units count in full. This excludes dedicated freight and goods made only for sale.</p>
         {fields.inventory === 'corporation' && <>
           <h3>Staged freight · optional</h3>
           <p>Give each separate freight division one route. Use an existing site and a different final factory, market or storage ID.
@@ -534,7 +767,8 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
           </fieldset>)}
           <button disabled={routes.length >= 8} onClick={() => { reset(); setRoutes([...routes, emptyRoute]); }}>+ Add freight division</button>
         </>}
-        <Materials key={selected + '-' + profiles.selected} labels={profiles.names} rows={rows} update={updateMaterials}/>
+        <PlanningOptions value={planning} sites={reserveSites} update={next => { reset(); setPlanning(next); }}/>
+        <Materials key={selected + '-' + profiles.selected} labels={profiles.names} sites={reserveSites} rows={rows} update={updateMaterials}/>
         <h3>03　Surplus</h3>
         <label className="sm-check"><input type="checkbox" checked={surplus} onChange={event => {
           reset(); setSurplus(event.target.checked); setReviewed(false);
@@ -575,8 +809,13 @@ export default function SupplyPanel({ characters, demo, openConnections, writes,
         setNotice('Verify the pending reports before loading. An unsaved departure must be reported again.');
       }}>{write.retryable ? 'Stop retrying and check trips' : 'Check trips again'}</button>
     </div>}
-    {view && !expanded && <div hidden={expired} inert={!!busy} aria-busy={!!busy}>
-      <SupplyLists {...view} original={view.plan} transit={{ reports, snapshot: view.snapshot, report, clear }}
+    {view && !expanded && <div inert={!!write} aria-busy={!!busy}>
+      <SupplyLists {...view} expires={referenceOnly ? 0 : view.expires} canAct={canAct}
+        original={view.plan} transit={{ reports, snapshot: view.snapshot, report, clear }}
+        observations={observations} onObservations={next => {
+          if (canAct())
+            setObservations(old => old === observations ? next : old);
+        }}
         plan={remainingPlan(view.result, view.plan, { reports, snapshot: view.snapshot })} list={list} setList={setList}/>
     </div>}
   </section>;

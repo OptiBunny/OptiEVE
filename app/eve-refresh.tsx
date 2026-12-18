@@ -159,9 +159,11 @@ function Age({ observed }: { observed: number }) {
       document.removeEventListener('visibilitychange', update);
     };
   }, [observed]);
-  const minutes = Math.floor((now - observed) / 60000);
+  // Absorb small differences between server and device clocks in the label
+  // only. Reads and action deadlines still use the original timestamps.
+  const minutes = Math.floor(Math.max(0, now - observed) / 60000);
   return <time dateTime={new Date(observed).toISOString()} title={new Date(observed).toLocaleString()}>
-    {minutes < 0 ? 'Check device time' : minutes === 0 ? 'Under a minute old' : minutes.toLocaleString() + ' min old'}
+    {observed > now + 5000 ? 'Check device time' : minutes === 0 ? 'Under a minute old' : minutes.toLocaleString() + ' min old'}
   </time>;
 }
 

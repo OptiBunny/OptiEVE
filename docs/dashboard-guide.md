@@ -6,7 +6,9 @@ Use **Setup → Connections** to review a character’s access. In character wor
 
 Select a view and load it once. OptiEVE shows the age of the oldest reported read and the next refresh time on your device. It uses EVE’s cache deadlines. An open tab that wakes after a delay checks once for overdue data. You can still refresh manually. Missing or stale timing, a failed read or a rate limit can pause updates. Wait for access to recover before retrying.
 
-The overview updates due sections together. Supply Manager can check just your wallet, location or ship while the rest of the evidence is current. Changes to the ship or dock can require a new stock check. Reports that calculate one result from several sources read those inputs together. A plan past its safety limit stays hidden until fresh evidence is available.
+The overview updates due sections together. Supply Manager can check just your wallet, location or ship while the rest of the evidence is current. Changes to the ship or dock can require a new stock check. Reports that calculate one result from several sources read those inputs together.
+
+During an update or a temporary interruption, you can still browse the previous Supply Manager plan for the same setup. **Previous plan for reference only** means the figures describe the last check. Copying, calculating loads and changing trips are paused. Choose **Refresh plan** to retry after an interruption. **Edit setup** stops the current read. Changing the character, setup or access can clear the previous plan.
 
 Editing setup or saving a departure pauses updates to the plan. Your selected route and sorting survive an automatic update. A reported departure stays on hold until you reconcile it yourself. Closing the window stops refresh. On reopening, choose the view and load it again. OptiEVE checks your current access before restoring saved profiles and pending trips. Automatic refresh never saves wallet history, advances to a new page or takes an action in EVE.
 
@@ -33,6 +35,41 @@ Open **Operations → Supply Manager**. You can use the desktop app without Chat
 2. Add materials and set your targets. A **Make** rule also counts its ingredients toward the 24 distinct item types per plan. Enter planned demand once. Leave out inputs already installed in jobs.
 3. Check your own orders in EVE before confirming that other orders you own do not affect the selected prices. Choose **Refresh plan**. If the check is missing, quotes and ISK targets are unavailable. Review the prices again after changing the station, materials or production policy.
 4. Choose **Save profile** to reuse this setup. On your next visit, check the selected character and profile before refreshing. Each saved profile has a number in the current list. Check the number and saved factory in the deletion prompt, especially when profiles have similar names.
+
+### Stock and blueprint coverage
+
+An office outside your selected sites is excluded only when its location can be verified. Missing containers, conflicting locations and unsupported storage such as AutoFit can leave a material on hold. Open **Check before acting** for the affected site and type. Unrelated stock can still appear in the lists.
+
+At 25,000 blueprint records, the list may be incomplete even after all pages arrive. Supply Manager can use an idle original or enough verified copy runs at the factory. The copy count is a minimum. An unmatched blueprint stays unknown. If the confirmed runs fall short, check the library in EVE before planning inputs. Usage estimates use base quantities when the full library is uncertain.
+
+### Reserve transfers and stock markers
+
+Both settings are optional. Save the profile to keep them.
+
+- **Minimum reserve transfer (ISK)** applies to each material between the factory and each reserve, in either direction. The planner multiplies the actual units to move by the selected planning price. A transfer worth exactly the minimum qualifies. Smaller transfers and transfers without a verified price wait until a later refresh. Dedicated freight is exempt. Clear the field to disable the minimum. In a rule, enter zero to disable it for that material only.
+- **Treat one unit as an out-of-stock marker** leaves a single unit in place when the complete working stock and selected deliveries at one site add up to one. You’ll see one physical unit and zero available. The planner replenishes normally. Two or more units all count. Dedicated freight and goods made only for sale stay separate.
+
+Open **Deferred reserve transfers** to see what’s waiting. If the factory needs 15 units and storage has 8, the remaining gap is 7 even when the 8 must wait. Orders and jobs can reduce that gap. The planner checks cargo space and the per-ship value limit separately when you pack.
+
+### Stock limits and orders
+
+Use **Advanced planning defaults** for shared settings. Use **Advanced rule settings** for a material or group. A single-material rule takes precedence over a group. Blank optional fields leave the existing target-based plan in place.
+
+- Set the **Planning price** to the lowest competing sell or highest competing buy at your market station. The default is the lowest sell. Verify your other orders before refreshing. This choice affects ISK stock limits, estimates, lots and transfer values. The actual bid calculation, local listing price and cargo valuation have their own rules.
+- Use **Reorder point** to wait until the factory balance after commitments drops below that point, then refill toward **Factory target**. Set a separate **Factory upper limit** in units or ISK to override the shared surplus limit for this material. It does not create demand. For an ISK limit, retain a whole unit when the limit falls inside that unit. Refills round down at the ceiling.
+- A reserve band starts a refill below its minimum and stops at its ceiling. At or above the minimum, routine top-ups wait. A site default applies to materials with a positive reserve target. A rule can specify a different band for the site, including zero for both limits to exclude it. Pending orders, jobs and transfers count once. Check **Stock, shortages & calculations** for gaps and remaining space.
+- An ISK lot replaces the unit lot. Divide its value by the planning price and round down to whole units. If a full lot fits at the destination, the planner keeps it. Otherwise it buys only the remaining shortfall. If a full manufacturing run will not fit, check capacity before scheduling it.
+- A selling station that doubles as reserve storage shares its ceiling across incoming transfers, purchases, job output and sales cargo. For finished goods, a reserve ceiling limits arrivals without creating a refill order. **Keep at factory** also holds uncommitted dual-use and finished goods there. Freight already set aside for delivery keeps its assigned route.
+- If an order, refill or recipe would exceed the planning range of one trillion units, check the price and reduce the target or split the work into smaller batches. The planner withholds unsupported quantities and keeps independent materials visible.
+- Use **Buy** for purchased inputs such as reaction products, **Make** for manufactured components, or **Ignore** to leave an item out. Choose finished goods only for products you sell without consuming. Dual use protects production needs first. Enable **Surplus** to review sales or storage moves. Automatic storage overflow needs one verified reserve. If you have more than one, the planner asks you to choose where to send it.
+
+### Consumption estimates
+
+Enable **Estimate demand from job starts** to compare fixed targets with observed use. Choose a history window, lead time, safety percentage and days of factory and reserve cover. The app counts direct inputs once per manufacturing job started at this factory within the window, including completed jobs where available. A long job does not consume those inputs again on refresh. The estimate uses matching blueprint efficiency for open jobs when available. Other jobs use base quantities. Facility bonuses are unknown.
+
+An estimate needs at least two observed starts for the material. The job list may cover less than the requested window. Review the evidence and gaps before choosing **Use forecast targets except on fixed rules**. The app multiplies estimated daily use by cover days plus lead time, adds safety stock and rounds up. Material limits and reserve bands take precedence. Choose **Keep manual targets when forecasts are applied** for an exception. Missing or uncertain history leaves the fixed targets in effect.
+
+**Record free stock** keeps a manual comparison of known free factory quantities in this open plan. Choose how many observations to keep or clear them. Refresh keeps comparisons for the same verified connection and setup. Changing the setup or leaving the plan clears them. A stock change does not establish a sale, transfer or consumption. Observations never change job totals. Reconcile outstanding trips before planning against newly observed capacity.
 
 ### Reporting a trip
 

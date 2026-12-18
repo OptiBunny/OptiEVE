@@ -1,5 +1,14 @@
 export type SupplyOwner = 'character' | 'corporation';
 export type SupplyPolicy = 'buy' | 'make' | 'ignore';
+export type SupplyReserveBand = { siteId: number; unit: 'units' | 'ISK'; minimum: string; ceiling: string };
+export type SupplyForecast = {
+  windowDays: number;
+  leadDays: number;
+  safetyPercent: number;
+  factoryDays: number;
+  reserveDays: number;
+  apply: boolean;
+};
 export type SupplyRule = {
   // A single-type override takes precedence over a multi-material group.
   typeIds: number[];
@@ -12,6 +21,14 @@ export type SupplyRule = {
   upcoming: number;
   reserved: number; // physically present but committed at factory
   lot: number;
+  reorder?: string;
+  factoryMax?: string;
+  factoryMaxUnit?: 'units' | 'ISK';
+  lotISK?: string;
+  minimumTransferISK?: string;
+  reserveBands?: SupplyReserveBand[];
+  surplusRoute?: 'hold' | 'storage' | 'market';
+  fixedTargets?: boolean;
 };
 export type SupplyRequest = {
   characterId: number;
@@ -31,6 +48,12 @@ export type SupplyRequest = {
   deliveryIds: number[];
   capacityM3: number | null;
   cargoLimitISK?: string;
+  minimumTransferISK?: string;
+  singleUnitMarker?: boolean;
+  pricingBasis?: 'sell' | 'buy';
+  reserveBands?: SupplyReserveBand[];
+  forecast?: SupplyForecast;
+  priorityBands?: { critical: number; high: number; medium: number };
   feeBps: number;
   minimumFeeISK: string;
   otherOwnedOrdersReviewed: boolean;
@@ -49,6 +72,7 @@ export type SupplyItem = {
 };
 export type SupplyStock = {
   locationId: number;
+  pendingBuy?: number | null;
   working?: { division: number; quantity: number | null }[];
   freight?: { division: number; quantity: number | null }[];
   available: number | null; // selected hangar, excludes deliveries
@@ -56,6 +80,7 @@ export type SupplyStock = {
   incoming: number | null; // job output, excludes unfilled orders
 };
 export type SupplyMaterial = SupplyItem & {
+  usage?: { units: number | null; starts: number; basis: 'base' | 'adjusted' | 'unknown'; reason: string };
   product?: { delivered: number | null; pending: number | null; activeInput: boolean | null; hubListed: number | null };
   cargo?: { quantity: number; asOf: string };
   stock: SupplyStock[];
@@ -116,7 +141,7 @@ type SupplyLine = {
 };
 export type SupplyPurchase = SupplyLine & {
   shortage: number;
-  quantity: number; // rounded to whole lots
+  quantity: number; // last lot can be partial at a configured ceiling
   lot: number;
   nextLotUrgency: SupplyUrgency; // first proposal, before wallet allocation
   factoryLots: number;
@@ -176,10 +201,25 @@ export type SupplyCoverage = {
   ingredients: number; // additional requirements for proposed runs
   reserved: number;
   factoryTarget: number | null;
+  reorder?: number | null;
+  factoryMax?: { amount: string; unit: 'units' | 'ISK'; keep: number | null; manual: boolean };
+  forecast?: {
+    applied: boolean;
+    factory: number | null;
+    reserve: number | null;
+    remainingDays: number | null;
+    valueISK: string | null;
+    reason: string;
+  };
   reserveTarget: number | null;
   factoryAvailable: number | null; // free stock before demand and hauls
   factoryShort: number | null; // after allocation, excluding pending supply
-  reserves: { locationId: number; available: number | null; short: number | null }[];
+  markerSites?: number[]; // complete working stock plus eligible deliveries totals one
+  deferredTransfers?: { from: number; to: number; quantity: number; valueISK: string | null; minimumISK?: string }[];
+  reserves: {
+    locationId: number; available: number | null; short: number | null;
+    band?: { minimum: number; ceiling: number; pending: number; room: number; triggered: boolean };
+  }[];
   pendingBuy: number | null;
   incoming: number | null;
   shortage: number | null; // after pending supply
